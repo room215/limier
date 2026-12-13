@@ -60,6 +60,7 @@ type probeConfig struct {
 	execMode         execProbeMode
 	hasTCPv4         bool
 	hasTCPv6         bool
+	hasInetDgramConn bool
 	hasUDPConn4      bool
 	hasUDPConn6      bool
 	hasUDPSend4      bool
@@ -71,8 +72,8 @@ type probeConfig struct {
 
 func (p probeConfig) summary() string {
 	return fmt.Sprintf(
-		"exec=%s tcp4=%t tcp6=%t udpconn4=%t udpconn6=%t udpsend4=%t udpsend6=%t file=%s open=%t openat2=%t",
-		p.execMode, p.hasTCPv4, p.hasTCPv6, p.hasUDPConn4, p.hasUDPConn6, p.hasUDPSend4, p.hasUDPSend6, p.fileMode, p.hasOpenKprobe, p.hasOpenat2Kprobe,
+		"exec=%s tcp4=%t tcp6=%t dgramconn=%t udpconn4=%t udpconn6=%t udpsend4=%t udpsend6=%t file=%s open=%t openat2=%t",
+		p.execMode, p.hasTCPv4, p.hasTCPv6, p.hasInetDgramConn, p.hasUDPConn4, p.hasUDPConn6, p.hasUDPSend4, p.hasUDPSend6, p.fileMode, p.hasOpenKprobe, p.hasOpenat2Kprobe,
 	)
 }
 
@@ -917,8 +918,11 @@ func detectProbeConfig() probeConfig {
 
 	cfg.hasTCPv4 = kernelHasSymbols("tcp_v4_connect")
 	cfg.hasTCPv6 = kernelHasSymbols("tcp_v6_connect")
-	cfg.hasUDPConn4 = kernelHasSymbols("ip4_datagram_connect")
-	cfg.hasUDPConn6 = kernelHasSymbols("ip6_datagram_connect")
+	cfg.hasInetDgramConn = kernelHasSymbols("inet_dgram_connect")
+	if !cfg.hasInetDgramConn {
+		cfg.hasUDPConn4 = kernelHasSymbols("ip4_datagram_connect")
+		cfg.hasUDPConn6 = kernelHasSymbols("ip6_datagram_connect")
+	}
 	cfg.hasUDPSend4 = kernelHasSymbols("udp_sendmsg")
 	cfg.hasUDPSend6 = kernelHasSymbols("udpv6_sendmsg")
 
@@ -1082,6 +1086,33 @@ func buildNetworkProbes(cgroupPath string, eventMarker string, probes probeConfi
     }
   }
 }`, cgroupPath, eventMarker))
+	}
+
+	if probes.hasInetDgramConn {
+		// inet_dgram_connect handles both AF_INET and AF_INET6 datagram connect()
+		// before transport-specific hooks, regardless of udp_prot.connect internals.
+		sections = append(sections, fmt.Sprintf(`kprobe:inet_dgram_connect
+/cgroup == cgroupid(%q)/
+{
+  if (arg1 != 0 && arg2 >= 16) {
+    $fam = *(uint16 *)kptr(arg1);
+    if ($fam == 2) {
+      $sa = (struct sockaddr_in *)arg1;
+      $p = (uint64)$sa->sin_port;
+      $port = (($p >> 8) & 0xff) | (($p & 0xff) << 8);
+      if ($port > 0) {
+        printf("%s\tnet\t%%llu\tudp\t%%s\t%%llu\t%%s\n", nsecs, ntop(2, $sa->sin_addr.s_addr), $port, comm);
+      }
+    } else if ($fam == 10 && arg2 >= 28) {
+      $sa6 = (struct sockaddr_in6 *)arg1;
+      $p = (uint64)$sa6->sin6_port;
+      $port = (($p >> 8) & 0xff) | (($p & 0xff) << 8);
+      if ($port > 0) {
+        printf("%s\tnet\t%%llu\tudp\t%%s\t%%llu\t%%s\n", nsecs, ntop(10, $sa6->sin6_addr.in6_u.u6_addr8), $port, comm);
+      }
+    }
+  }
+}`, cgroupPath, eventMarker, eventMarker))
 	}
 
 	if probes.hasUDPConn4 {

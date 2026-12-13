@@ -31,8 +31,7 @@ func TestBuildBpftraceScriptSignalsReadyAfterAllProbes(t *testing.T) {
 				execMode:         execProbeKprobeAMD64,
 				hasTCPv4:         true,
 				hasTCPv6:         true,
-				hasUDPConn4:      true,
-				hasUDPConn6:      true,
+				hasInetDgramConn: true,
 				hasUDPSend4:      true,
 				hasUDPSend6:      true,
 				fileMode:         fileProbeKprobeAMD64,
@@ -43,7 +42,7 @@ func TestBuildBpftraceScriptSignalsReadyAfterAllProbes(t *testing.T) {
 				"kprobe:__x64_sys_execveat",
 				"kprobe:tcp_v4_connect",
 				"kprobe:tcp_v6_connect",
-				"kprobe:ip4_datagram_connect",
+				"kprobe:inet_dgram_connect",
 				"kprobe:udp_sendmsg",
 				"kprobe:__x64_sys_openat",
 				"kprobe:__x64_sys_open",
@@ -440,6 +439,7 @@ func TestBpftraceCollectorCapturesChildExecsInDedicatedCgroup(t *testing.T) {
 	}
 
 	events, err := stepCapture.Finish(context.Background())
+	t.Logf("collector diagnostics: %s", session.diagnosticSummary())
 	if err != nil {
 		t.Fatalf("finish step capture: %v (%s)", err, session.diagnosticSummary())
 	}
