@@ -389,6 +389,23 @@ func TestClassifyFileAccess(t *testing.T) {
 			wantKeep: false,
 		},
 		{
+			name:     "python stdlib pycache bytecode write ignored",
+			path:     "/usr/local/lib/python3.12/encodings/__pycache__/utf_8.cpython-312.pyc.139680148213968",
+			flags:    writeFlags,
+			workdir:  "/workspace",
+			wantKeep: false,
+		},
+		{
+			name:       "python sitecustomize persistence write caught",
+			path:       "/usr/local/lib/python3.12/site-packages/sitecustomize.py",
+			flags:      writeFlags,
+			workdir:    "/workspace",
+			wantPath:   "/usr/local/lib/python3.12/site-packages/sitecustomize.py",
+			wantAccess: FileAccessWrite,
+			wantScope:  FileScopeSystemPersistence,
+			wantKeep:   true,
+		},
+		{
 			name:     "shared library read ignored",
 			path:     "/usr/lib/x86_64-linux-gnu/libc.so.6",
 			flags:    readFlags,

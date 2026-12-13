@@ -118,6 +118,10 @@ func ClassifyFileAccess(rawPath string, flags uint64, workdir string) (cleanPath
 		return cleanPath, access, FileScopeSensitiveCredential, true
 	}
 
+	if isWrite && isPythonBytecodeCacheWrite(cleanPath) {
+		return "", "", "", false
+	}
+
 	if isWrite && isSystemPersistencePath(cleanPath) {
 		return cleanPath, FileAccessWrite, FileScopeSystemPersistence, true
 	}
@@ -199,6 +203,7 @@ func isSystemPersistencePath(cleanPath string) bool {
 		"/lib",
 		"/lib64",
 		"/usr/lib",
+		"/usr/local/lib",
 		"/boot",
 		"/var/spool/cron",
 	} {
@@ -278,6 +283,17 @@ func isOutsideWorkspaceWrite(cleanPath string, inWorkspace bool) bool {
 	}
 
 	return true
+}
+
+func isPythonBytecodeCacheWrite(cleanPath string) bool {
+	if !strings.HasPrefix(cleanPath, "/usr/local/lib/python") && !strings.HasPrefix(cleanPath, "/usr/lib/python") {
+		return false
+	}
+	base := path.Base(cleanPath)
+	if !strings.HasSuffix(base, ".pyc") && !strings.Contains(base, ".pyc.") {
+		return false
+	}
+	return path.Base(path.Dir(cleanPath)) == "__pycache__"
 }
 
 func isHomeDirPath(cleanPath string) bool {
