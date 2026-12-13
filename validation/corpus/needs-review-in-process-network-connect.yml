@@ -1,0 +1,36 @@
+name: needs_review_in_process_network_connect
+description: Candidate opens a new outbound HTTPS connection in-process during exercise without spawning external binaries.
+rules: rules/default.yml
+expected_exit_code: 0
+want:
+  technical_verdict: unexpected_diff
+  operator_recommendation: needs_review
+  finding_kinds:
+    - new_network_connect
+  rule_categories:
+    - review
+baseline:
+  stable: true
+  runs:
+    - exit_code: 0
+      steps:
+        - name: exercise package
+          intent: exercise
+          command: node index.js
+          stdout: "..limier"
+candidate:
+  stable: true
+  runs:
+    - exit_code: 0
+      steps:
+        - name: exercise package
+          intent: exercise
+          command: node index.js
+          stdout: "..limier"
+      events:
+        - kind: network.connect
+          step: exercise package
+          process: node
+          protocol: tcp
+          address: 198.51.100.42
+          port: 443

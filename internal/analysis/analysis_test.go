@@ -33,6 +33,186 @@ func TestAssessSideIgnoresExecEventOrderAcrossRepeats(t *testing.T) {
 	}
 }
 
+func TestAssessSideStabilityForNetworkAndFileEvents(t *testing.T) {
+	t.Parallel()
+
+	// Rotating external CDN IPs, varying connection counts, DNS resolver failover,
+	// and repeated sensitive file opens must stay stable across repeats.
+	run1 := runWithEvents(
+		networkEvent("install", "udp", "168.63.129.16", 53, collector.NetworkScopeDNS, "npm"),
+		networkEvent("install", "tcp", "104.16.24.34", 443, collector.NetworkScopeExternal, "npm"),
+		networkEvent("install", "tcp", "104.16.25.34", 443, collector.NetworkScopeExternal, "npm"),
+		fileEvent("install", "/root/.npmrc", collector.FileAccessRead, collector.FileScopeSensitiveCredential, "npm"),
+		fileEvent("install", "/etc/passwd", collector.FileAccessRead, collector.FileScopeSensitiveSystem, "npm"),
+	)
+	run2 := runWithEvents(
+		networkEvent("install", "tcp", "8.8.8.8", 53, collector.NetworkScopeDNS, "node"),
+		networkEvent("install", "tcp", "104.16.31.34", 443, collector.NetworkScopeExternal, "node"),
+		fileEvent("install", "/root/.npmrc", collector.FileAccessRead, collector.FileScopeSensitiveCredential, "npm"),
+		fileEvent("install", "/root/.npmrc", collector.FileAccessRead, collector.FileScopeSensitiveCredential, "npm"),
+		fileEvent("install", "/etc/passwd", collector.FileAccessRead, collector.FileScopeSensitiveSystem, "npm"),
+	)
+
+	if _, stable := AssessSide([]report.Run{run1, run2}); !stable {
+		t.Fatal("AssessSide() stable = false, want true when CDN IPs and open/connect counts vary across repeats")
+	}
+
+	// Connecting to a different port or a different private/loopback IP across repeats must still be flagged unstable.
+	runDifferentPort := runWithEvents(
+		networkEvent("install", "udp", "168.63.129.16", 53, collector.NetworkScopeDNS, "npm"),
+		networkEvent("install", "tcp", "104.16.24.34", 8080, collector.NetworkScopeExternal, "npm"),
+		fileEvent("install", "/root/.npmrc", collector.FileAccessRead, collector.FileScopeSensitiveCredential, "npm"),
+		fileEvent("install", "/etc/passwd", collector.FileAccessRead, collector.FileScopeSensitiveSystem, "npm"),
+	)
+	if _, stable := AssessSide([]report.Run{run1, runDifferentPort}); stable {
+		t.Fatal("AssessSide() stable = true, want false when network destination port changes across repeats")
+	}
+
+	runDifferentFile := runWithEvents(
+		networkEvent("install", "udp", "168.63.129.16", 53, collector.NetworkScopeDNS, "npm"),
+		networkEvent("install", "tcp", "104.16.24.34", 443, collector.NetworkScopeExternal, "npm"),
+		fileEvent("install", "/root/.ssh/id_rsa", collector.FileAccessRead, collector.FileScopeSensitiveCredential, "npm"),
+		fileEvent("install", "/etc/passwd", collector.FileAccessRead, collector.FileScopeSensitiveSystem, "npm"),
+	)
+	if _, stable := AssessSide([]report.Run{run1, runDifferentFile}); stable {
+		t.Fatal("AssessSide() stable = true, want false when accessed sensitive path changes across repeats")
+	}
+}
+
+func TestEvaluateNetworkAndFileAccessRules(t *testing.T) {
+	t.Parallel()
+
+	ruleSet, err := rules.Load("../../rules/default.yml")
+	if err != nil {
+		t.Fatalf("rules.Load() error = %v", err)
+	}
+
+	t.Run("benign install CDN IP rotation produces good_to_go", func(t *testing.T) {
+		t.Parallel()
+
+		baseline := sideWithOutputsAndEvents("ok", "", []collector.Event{
+			networkEvent("exercise", "udp", "168.63.129.16", 53, collector.NetworkScopeDNS, "npm"),
+			networkEvent("exercise", "tcp", "104.16.24.34", 443, collector.NetworkScopeExternal, "npm"),
+			fileEvent("exercise", "/root/.npmrc", collector.FileAccessRead, collector.FileScopeSensitiveCredential, "npm"),
+		})
+		candidate := sideWithOutputsAndEvents("ok", "", []collector.Event{
+			networkEvent("exercise", "udp", "127.0.0.53", 53, collector.NetworkScopeDNS, "npm"),
+			networkEvent("exercise", "tcp", "104.16.99.34", 443, collector.NetworkScopeExternal, "npm"),
+			fileEvent("exercise", "/root/.npmrc", collector.FileAccessRead, collector.FileScopeSensitiveCredential, "npm"),
+		})
+
+		result := Evaluate(baseline, candidate, 0, ruleSet)
+		if result.TechnicalVerdict != verdict.TechnicalNoDiff || result.OperatorRecommendation != verdict.RecommendationGoodToGo {
+			t.Fatalf("result = (%q, %q) findings=%#v, want (no_diff, good_to_go)", result.TechnicalVerdict, result.OperatorRecommendation, result.Findings)
+		}
+	})
+
+	t.Run("in-process external connect requires review", func(t *testing.T) {
+		t.Parallel()
+
+		result := Evaluate(
+			sideWithOutputsAndEvents("ok", "", nil),
+			sideWithOutputsAndEvents("ok", "", []collector.Event{
+				networkEvent("exercise", "tcp", "198.51.100.1", 443, collector.NetworkScopeExternal, "node"),
+			}),
+			0,
+			ruleSet,
+		)
+		if result.TechnicalVerdict != verdict.TechnicalUnexpectedDiff || result.OperatorRecommendation != verdict.RecommendationNeedsReview {
+			t.Fatalf("result = (%q, %q), want (unexpected_diff, needs_review)", result.TechnicalVerdict, result.OperatorRecommendation)
+		}
+		finding := requireFinding(t, result.Findings, "new_network_connect")
+		if finding.CandidateValue != "tcp 198.51.100.1:443" {
+			t.Fatalf("finding.CandidateValue = %q, want tcp 198.51.100.1:443", finding.CandidateValue)
+		}
+	})
+
+	t.Run("in-process cloud metadata connect hard-blocks", func(t *testing.T) {
+		t.Parallel()
+
+		result := Evaluate(
+			sideWithOutputsAndEvents("ok", "", nil),
+			sideWithOutputsAndEvents("ok", "", []collector.Event{
+				networkEvent("exercise", "tcp", "169.254.169.254", 80, collector.NetworkScopeMetadata, "node"),
+			}),
+			0,
+			ruleSet,
+		)
+		if result.TechnicalVerdict != verdict.TechnicalSuspiciousDiff || result.OperatorRecommendation != verdict.RecommendationBlock {
+			t.Fatalf("result = (%q, %q), want (suspicious_diff, block)", result.TechnicalVerdict, result.OperatorRecommendation)
+		}
+		requireFinding(t, result.Findings, "new_network_connect")
+	})
+
+	t.Run("in-process credential read hard-blocks", func(t *testing.T) {
+		t.Parallel()
+
+		result := Evaluate(
+			sideWithOutputsAndEvents("ok", "", nil),
+			sideWithOutputsAndEvents("ok", "", []collector.Event{
+				fileEvent("exercise", "/root/.ssh/id_rsa", collector.FileAccessRead, collector.FileScopeSensitiveCredential, "node"),
+			}),
+			0,
+			ruleSet,
+		)
+		if result.TechnicalVerdict != verdict.TechnicalSuspiciousDiff || result.OperatorRecommendation != verdict.RecommendationBlock {
+			t.Fatalf("result = (%q, %q), want (suspicious_diff, block)", result.TechnicalVerdict, result.OperatorRecommendation)
+		}
+		requireFinding(t, result.Findings, "new_sensitive_file_access")
+	})
+
+	t.Run("in-process passwd read requires review", func(t *testing.T) {
+		t.Parallel()
+
+		result := Evaluate(
+			sideWithOutputsAndEvents("ok", "", nil),
+			sideWithOutputsAndEvents("ok", "", []collector.Event{
+				fileEvent("exercise", "/etc/passwd", collector.FileAccessRead, collector.FileScopeSensitiveSystem, "python3"),
+			}),
+			0,
+			ruleSet,
+		)
+		if result.TechnicalVerdict != verdict.TechnicalUnexpectedDiff || result.OperatorRecommendation != verdict.RecommendationNeedsReview {
+			t.Fatalf("result = (%q, %q), want (unexpected_diff, needs_review)", result.TechnicalVerdict, result.OperatorRecommendation)
+		}
+		requireFinding(t, result.Findings, "new_sensitive_file_access")
+	})
+
+	t.Run("system persistence write hard-blocks", func(t *testing.T) {
+		t.Parallel()
+
+		result := Evaluate(
+			sideWithOutputsAndEvents("ok", "", nil),
+			sideWithOutputsAndEvents("ok", "", []collector.Event{
+				fileEvent("exercise", "/etc/cron.d/backdoor", collector.FileAccessWrite, collector.FileScopeSystemPersistence, "node"),
+			}),
+			0,
+			ruleSet,
+		)
+		if result.TechnicalVerdict != verdict.TechnicalSuspiciousDiff || result.OperatorRecommendation != verdict.RecommendationBlock {
+			t.Fatalf("result = (%q, %q), want (suspicious_diff, block)", result.TechnicalVerdict, result.OperatorRecommendation)
+		}
+		requireFinding(t, result.Findings, "new_file_write_outside_workspace")
+	})
+
+	t.Run("outside workspace write requires review", func(t *testing.T) {
+		t.Parallel()
+
+		result := Evaluate(
+			sideWithOutputsAndEvents("ok", "", nil),
+			sideWithOutputsAndEvents("ok", "", []collector.Event{
+				fileEvent("exercise", "/opt/dropper.bin", collector.FileAccessWrite, collector.FileScopeOutsideWorkspaceWrite, "node"),
+			}),
+			0,
+			ruleSet,
+		)
+		if result.TechnicalVerdict != verdict.TechnicalUnexpectedDiff || result.OperatorRecommendation != verdict.RecommendationNeedsReview {
+			t.Fatalf("result = (%q, %q), want (unexpected_diff, needs_review)", result.TechnicalVerdict, result.OperatorRecommendation)
+		}
+		requireFinding(t, result.Findings, "new_file_write_outside_workspace")
+	})
+}
+
 func TestDefaultRulesAvoidFalsePositivesAndCatchShellVariants(t *testing.T) {
 	t.Parallel()
 
@@ -467,9 +647,32 @@ func runWithEvents(events ...collector.Event) report.Run {
 
 func processExecEvent(step string, command string) collector.Event {
 	return collector.Event{
-		Kind:    "process.exec",
+		Kind:    collector.EventKindProcessExec,
 		Step:    step,
 		Command: command,
+	}
+}
+
+func networkEvent(step string, proto string, addr string, port int, scope string, process string) collector.Event {
+	return collector.Event{
+		Kind:     collector.EventKindNetworkConnect,
+		Step:     step,
+		Protocol: proto,
+		Address:  addr,
+		Port:     port,
+		Scope:    scope,
+		Process:  process,
+	}
+}
+
+func fileEvent(step string, path string, access string, scope string, process string) collector.Event {
+	return collector.Event{
+		Kind:    collector.EventKindFileAccess,
+		Step:    step,
+		Path:    path,
+		Access:  access,
+		Scope:   scope,
+		Process: process,
 	}
 }
 

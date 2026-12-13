@@ -6,13 +6,46 @@ import (
 	"time"
 )
 
-const EventKindProcessExec = "process.exec"
+const (
+	EventKindProcessExec    = "process.exec"
+	EventKindNetworkConnect = "network.connect"
+	EventKindFileAccess     = "file.access"
+
+	NetworkScopeMetadata = "metadata"
+	NetworkScopeDNS      = "dns"
+	NetworkScopeLoopback = "loopback"
+	NetworkScopePrivate  = "private"
+	NetworkScopeExternal = "external"
+
+	FileAccessRead  = "read"
+	FileAccessWrite = "write"
+
+	FileScopeSensitiveCredential   = "sensitive_credential"
+	FileScopeSensitiveSystem       = "sensitive_system"
+	FileScopeSystemPersistence     = "system_persistence_write"
+	FileScopeOutsideWorkspaceWrite = "outside_workspace_write"
+)
+
+func DefaultSensors() []string {
+	return []string{
+		EventKindProcessExec,
+		EventKindNetworkConnect,
+		EventKindFileAccess,
+	}
+}
 
 type Event struct {
 	Kind       string    `json:"kind"`
 	Step       string    `json:"step,omitempty"`
 	Executable string    `json:"executable,omitempty"`
 	Command    string    `json:"command,omitempty"`
+	Process    string    `json:"process,omitempty"`
+	Protocol   string    `json:"protocol,omitempty"`
+	Address    string    `json:"address,omitempty"`
+	Port       int       `json:"port,omitempty"`
+	Path       string    `json:"path,omitempty"`
+	Access     string    `json:"access,omitempty"`
+	Scope      string    `json:"scope,omitempty"`
 	Timestamp  time.Time `json:"timestamp"`
 }
 
@@ -24,6 +57,7 @@ type RunContext struct {
 type StepContext struct {
 	Name                string
 	ContainerCgroupPath string
+	Workdir             string
 	KeepAlive           bool
 }
 

@@ -242,6 +242,8 @@ func compareRuns(baseline report.Run, candidate report.Run, expectedExitCode int
 	}
 
 	findings = append(findings, compareExecEvents(baseline, candidate, len(findings))...)
+	findings = append(findings, compareNetworkEvents(baseline, candidate, len(findings))...)
+	findings = append(findings, compareFileAccessEvents(baseline, candidate, len(findings))...)
 
 	return findings
 }
@@ -396,6 +398,326 @@ func countExecEvents(events []collector.Event) map[execEventKey]int {
 	return counts
 }
 
+type networkEventKey struct {
+	Step     string
+	Protocol string
+	Port     int
+	Scope    string
+	Address  string
+}
+
+type networkObservation struct {
+	Addresses map[string]struct{}
+	Processes map[string]struct{}
+	Protocols map[string]struct{}
+}
+
+func normalizeNetworkEvent(event collector.Event) (networkEventKey, string, string, string, bool) {
+	if event.Kind != collector.EventKindNetworkConnect {
+		return networkEventKey{}, "", "", "", false
+	}
+
+	proto := strings.ToLower(strings.TrimSpace(event.Protocol))
+	addr := strings.TrimSpace(event.Address)
+	scope := strings.TrimSpace(event.Scope)
+	port := event.Port
+
+	if scope == "" || proto == "" {
+		classifiedProto, classifiedAddr, classifiedScope, ok := collector.ClassifyNetworkConnect(proto, addr, port)
+		if !ok {
+			return networkEventKey{}, "", "", "", false
+		}
+		proto = classifiedProto
+		addr = classifiedAddr
+		if scope == "" {
+			scope = classifiedScope
+		}
+	}
+
+	if port <= 0 || proto == "" {
+		return networkEventKey{}, "", "", "", false
+	}
+
+	key := networkEventKey{
+		Step:     event.Step,
+		Protocol: proto,
+		Port:     port,
+		Scope:    scope,
+	}
+	switch scope {
+	case collector.NetworkScopeDNS:
+		// Normalize DNS across UDP/TCP and resolver failover IPs so benign installs stay deterministic.
+		key.Protocol = "dns"
+		key.Port = 53
+		key.Address = ""
+	case collector.NetworkScopeExternal:
+		// Omit external CDN IP addresses from the diff/stability key while preserving them in evidence and messages.
+		key.Address = ""
+	default:
+		// Preserve exact address for metadata, loopback, and private network targets.
+		key.Address = addr
+	}
+
+	return key, proto, addr, strings.TrimSpace(event.Process), true
+}
+
+func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFindings int) []report.Finding {
+	baselineKeys := map[networkEventKey]struct{}{}
+	for _, event := range baseline.Events {
+		if key, _, _, _, ok := normalizeNetworkEvent(event); ok {
+			baselineKeys[key] = struct{}{}
+		}
+	}
+
+	candidateObs := map[networkEventKey]*networkObservation{}
+	for _, event := range candidate.Events {
+		key, proto, addr, process, ok := normalizeNetworkEvent(event)
+		if !ok {
+			continue
+		}
+		obs, exists := candidateObs[key]
+		if !exists {
+			obs = &networkObservation{
+				Addresses: map[string]struct{}{},
+				Processes: map[string]struct{}{},
+				Protocols: map[string]struct{}{},
+			}
+			candidateObs[key] = obs
+		}
+		if addr != "" {
+			obs.Addresses[addr] = struct{}{}
+		}
+		if process != "" {
+			obs.Processes[process] = struct{}{}
+		}
+		if proto != "" {
+			obs.Protocols[proto] = struct{}{}
+		}
+	}
+
+	var newKeys []networkEventKey
+	for key := range candidateObs {
+		if _, exists := baselineKeys[key]; !exists {
+			newKeys = append(newKeys, key)
+		}
+	}
+
+	sort.Slice(newKeys, func(i int, j int) bool {
+		if newKeys[i].Step != newKeys[j].Step {
+			return newKeys[i].Step < newKeys[j].Step
+		}
+		if newKeys[i].Scope != newKeys[j].Scope {
+			return newKeys[i].Scope < newKeys[j].Scope
+		}
+		if newKeys[i].Protocol != newKeys[j].Protocol {
+			return newKeys[i].Protocol < newKeys[j].Protocol
+		}
+		if newKeys[i].Port != newKeys[j].Port {
+			return newKeys[i].Port < newKeys[j].Port
+		}
+		return newKeys[i].Address < newKeys[j].Address
+	})
+
+	stepPhases := stepPhases(baseline, candidate)
+	findings := make([]report.Finding, 0, len(newKeys))
+	for _, key := range newKeys {
+		obs := candidateObs[key]
+		addresses := sortedMapKeys(obs.Addresses)
+		processes := sortedMapKeys(obs.Processes)
+		protocols := sortedMapKeys(obs.Protocols)
+
+		protoLabel := key.Protocol
+		if len(protocols) > 0 && key.Scope == collector.NetworkScopeDNS {
+			protoLabel = strings.Join(protocols, "/")
+		}
+
+		target := fmt.Sprintf("%s port %d", key.Protocol, key.Port)
+		if key.Address != "" {
+			target = fmt.Sprintf("%s %s", key.Protocol, formatHostPort(key.Address, key.Port))
+		}
+
+		meta := []string{fmt.Sprintf("scope: %s", key.Scope)}
+		if key.Address == "" && len(addresses) > 0 {
+			meta = append(meta, "address: "+summarizeValues(addresses, 3))
+		}
+		if len(processes) > 0 {
+			meta = append(meta, "process: "+summarizeValues(processes, 3))
+		}
+
+		candidateValue := target
+		if len(addresses) > 0 {
+			endpoints := make([]string, 0, len(addresses))
+			for _, addr := range addresses {
+				endpoints = append(endpoints, fmt.Sprintf("%s %s", protoLabel, formatHostPort(addr, key.Port)))
+			}
+			candidateValue = summarizeValues(endpoints, 3)
+		}
+
+		findings = append(findings, report.Finding{
+			ID:             nextFindingID(existingFindings + len(findings)),
+			Kind:           "new_network_connect",
+			Step:           key.Step,
+			Phase:          stepPhases[key.Step],
+			Message:        fmt.Sprintf("candidate opened a new outbound network connection during step %q: %s (%s)", key.Step, target, strings.Join(meta, ", ")),
+			BaselineValue:  "none",
+			CandidateValue: candidateValue,
+			Evidence:       evidencePaths(baseline.EventsPath, candidate.EventsPath),
+		})
+	}
+
+	return findings
+}
+
+type fileEventKey struct {
+	Step   string
+	Access string
+	Path   string
+	Scope  string
+}
+
+func normalizeFileEvent(event collector.Event) (fileEventKey, string, bool) {
+	if event.Kind != collector.EventKindFileAccess {
+		return fileEventKey{}, "", false
+	}
+
+	cleanPath := strings.TrimSpace(event.Path)
+	access := strings.ToLower(strings.TrimSpace(event.Access))
+	scope := strings.TrimSpace(event.Scope)
+
+	if cleanPath == "" {
+		return fileEventKey{}, "", false
+	}
+
+	if scope == "" || access == "" {
+		var flags uint64
+		if access == collector.FileAccessWrite {
+			flags = collector.LinuxOpenWriteFlags
+		}
+		classifiedPath, classifiedAccess, classifiedScope, ok := collector.ClassifyFileAccess(cleanPath, flags, "")
+		if !ok {
+			if scope == "" {
+				return fileEventKey{}, "", false
+			}
+			if access == "" {
+				access = collector.FileAccessRead
+			}
+		} else {
+			cleanPath = classifiedPath
+			if access == "" {
+				access = classifiedAccess
+			}
+			if scope == "" {
+				scope = classifiedScope
+			}
+		}
+	}
+
+	return fileEventKey{
+		Step:   event.Step,
+		Access: access,
+		Path:   cleanPath,
+		Scope:  scope,
+	}, strings.TrimSpace(event.Process), true
+}
+
+func compareFileAccessEvents(baseline report.Run, candidate report.Run, existingFindings int) []report.Finding {
+	baselineKeys := map[fileEventKey]struct{}{}
+	for _, event := range baseline.Events {
+		if key, _, ok := normalizeFileEvent(event); ok {
+			baselineKeys[key] = struct{}{}
+		}
+	}
+
+	candidateProcs := map[fileEventKey]map[string]struct{}{}
+	for _, event := range candidate.Events {
+		key, process, ok := normalizeFileEvent(event)
+		if !ok {
+			continue
+		}
+		procs, exists := candidateProcs[key]
+		if !exists {
+			procs = map[string]struct{}{}
+			candidateProcs[key] = procs
+		}
+		if process != "" {
+			procs[process] = struct{}{}
+		}
+	}
+
+	var newKeys []fileEventKey
+	for key := range candidateProcs {
+		if _, exists := baselineKeys[key]; !exists {
+			newKeys = append(newKeys, key)
+		}
+	}
+
+	sort.Slice(newKeys, func(i int, j int) bool {
+		if newKeys[i].Step != newKeys[j].Step {
+			return newKeys[i].Step < newKeys[j].Step
+		}
+		if newKeys[i].Scope != newKeys[j].Scope {
+			return newKeys[i].Scope < newKeys[j].Scope
+		}
+		if newKeys[i].Path != newKeys[j].Path {
+			return newKeys[i].Path < newKeys[j].Path
+		}
+		return newKeys[i].Access < newKeys[j].Access
+	})
+
+	stepPhases := stepPhases(baseline, candidate)
+	findings := make([]report.Finding, 0, len(newKeys))
+	for _, key := range newKeys {
+		processes := sortedMapKeys(candidateProcs[key])
+		meta := []string{fmt.Sprintf("scope: %s", key.Scope)}
+		if len(processes) > 0 {
+			meta = append(meta, "process: "+summarizeValues(processes, 3))
+		}
+
+		kind := "new_sensitive_file_access"
+		verb := "accessed a sensitive path"
+		if key.Scope == collector.FileScopeSystemPersistence || key.Scope == collector.FileScopeOutsideWorkspaceWrite {
+			kind = "new_file_write_outside_workspace"
+			verb = "wrote outside workspace"
+		}
+
+		findings = append(findings, report.Finding{
+			ID:             nextFindingID(existingFindings + len(findings)),
+			Kind:           kind,
+			Step:           key.Step,
+			Phase:          stepPhases[key.Step],
+			Message:        fmt.Sprintf("candidate %s during step %q: %s %s (%s)", verb, key.Step, key.Access, key.Path, strings.Join(meta, ", ")),
+			BaselineValue:  "none",
+			CandidateValue: fmt.Sprintf("%s %s", key.Access, key.Path),
+			Evidence:       evidencePaths(baseline.EventsPath, candidate.EventsPath),
+		})
+	}
+
+	return findings
+}
+
+func formatHostPort(addr string, port int) string {
+	if strings.Contains(addr, ":") {
+		return fmt.Sprintf("[%s]:%d", addr, port)
+	}
+	return fmt.Sprintf("%s:%d", addr, port)
+}
+
+func sortedMapKeys(values map[string]struct{}) []string {
+	keys := make([]string, 0, len(values))
+	for value := range values {
+		keys = append(keys, value)
+	}
+	sort.Strings(keys)
+	return keys
+}
+
+func summarizeValues(values []string, limit int) string {
+	if len(values) <= limit {
+		return strings.Join(values, ", ")
+	}
+	return fmt.Sprintf("%s (+%d more)", strings.Join(values[:limit], ", "), len(values)-limit)
+}
+
 func stepPhases(baseline report.Run, candidate report.Run) map[string]string {
 	phases := map[string]string{}
 
@@ -496,11 +818,36 @@ func signature(run report.Run) string {
 	}
 	eventCounts := make(map[eventKey]int, len(run.Events))
 	for _, event := range run.Events {
-		eventCounts[eventKey{
-			Kind:    event.Kind,
-			Step:    event.Step,
-			Command: event.Command,
-		}]++
+		switch event.Kind {
+		case collector.EventKindNetworkConnect:
+			key, _, _, _, ok := normalizeNetworkEvent(event)
+			if !ok {
+				continue
+			}
+			// Unique-set presence avoids repeat flakiness from connection pooling and retries.
+			eventCounts[eventKey{
+				Kind:    event.Kind,
+				Step:    key.Step,
+				Command: fmt.Sprintf("%s|%d|%s|%s", key.Protocol, key.Port, key.Scope, key.Address),
+			}] = 1
+		case collector.EventKindFileAccess:
+			key, _, ok := normalizeFileEvent(event)
+			if !ok {
+				continue
+			}
+			// Unique-set presence avoids repeat flakiness when a path is opened multiple times.
+			eventCounts[eventKey{
+				Kind:    event.Kind,
+				Step:    key.Step,
+				Command: fmt.Sprintf("%s|%s|%s", key.Access, key.Path, key.Scope),
+			}] = 1
+		default:
+			eventCounts[eventKey{
+				Kind:    event.Kind,
+				Step:    event.Step,
+				Command: event.Command,
+			}]++
+		}
 	}
 	for key, count := range eventCounts {
 		sig.Events = append(sig.Events, eventSignature{

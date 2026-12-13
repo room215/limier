@@ -38,7 +38,7 @@ Do not use this skill for general application security review, dependency policy
 ## Preconditions
 
 - Docker must be available to the current user.
-- Kernel telemetry capture is Linux-only and requires `bpftrace`.
+- Kernel telemetry capture is Linux-only and requires `bpftrace` (capturing `process.exec`, `network.connect`, and `file.access`).
 - On macOS, Windows, or CI environments without `bpftrace`, use `telemetry.mode: off` for an output-only comparison that requires human review, or expect an inconclusive result.
 
 For local development in this repo, prefer:

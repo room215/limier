@@ -43,7 +43,7 @@ If you are triaging quickly, the operator recommendation is usually the more imp
 
 ## Telemetry Coverage
 
-Every completed report records its telemetry mode, status, and active sensors. Required telemetry must complete successfully before Limier can recommend `good_to_go`. Output-only runs use `telemetry.mode: off` and always require human review.
+Every completed report records its telemetry mode, status, and active sensors (`process.exec`, `network.connect`, and `file.access`). Required telemetry must complete successfully before Limier can recommend `good_to_go`. Output-only runs use `telemetry.mode: off` and always require human review.
 
 ## Exit Codes
 

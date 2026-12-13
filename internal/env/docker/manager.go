@@ -258,6 +258,7 @@ func (m Manager) executeStep(ctx context.Context, containerName string, containe
 		stepCapture, err = request.Collector.StartStepCapture(ctx, collector.StepContext{
 			Name:                step.Name,
 			ContainerCgroupPath: containerCgroupPath,
+			Workdir:             request.Workdir,
 			KeepAlive:           keepAlive,
 		})
 		if err != nil {

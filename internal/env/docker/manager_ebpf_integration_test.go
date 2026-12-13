@@ -51,6 +51,16 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 		t.Fatalf("start eBPF collector: %v", err)
 	}
 
+	step2Cmd := strings.Join([]string{
+		"/bin/busybox echo " + ebpfSmokeMarker + "_STEP2 >/dev/null",
+		"cat /etc/passwd >/dev/null",
+		"cat /root/.ssh/id_rsa >/dev/null 2>&1 || true",
+		"echo ok > /opt/limier-ebpf-write",
+		"busybox nc -w 1 198.51.100.1 4444 </dev/null >/dev/null 2>&1 || true",
+		"busybox nc -w 1 169.254.169.254 80 </dev/null >/dev/null 2>&1 || true",
+		"busybox nslookup example.invalid 198.51.100.2 >/dev/null 2>&1 || true",
+	}, "; ")
+
 	result, err := NewManager("docker").Run(ctx, RunRequest{
 		Side:        "candidate",
 		RunIndex:    1,
@@ -67,7 +77,7 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 			{
 				Name:    "eBPF smoke step 2",
 				Intent:  "exercise",
-				Command: "/bin/busybox echo " + ebpfSmokeMarker + "_STEP2 >/dev/null",
+				Command: step2Cmd,
 			},
 		},
 		EvidenceDir: t.TempDir(),
@@ -81,21 +91,61 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 		t.Fatalf("Docker eBPF smoke exit code = %d, steps = %#v", result.ExitCode, result.Steps)
 	}
 
-	foundStep1 := false
-	foundStep2 := false
+	var (
+		foundStep1Exec   bool
+		foundStep2Exec   bool
+		foundPasswdRead  bool
+		foundSSHRead     bool
+		foundOptWrite    bool
+		foundExternalTCP bool
+		foundMetadataTCP bool
+		foundDNSUDP      bool
+	)
 	for _, event := range result.Events {
-		if event.Kind != "process.exec" {
-			continue
-		}
-		if event.Step == "eBPF smoke" && strings.Contains(event.Command, ebpfSmokeMarker) && !strings.Contains(event.Command, ebpfSmokeMarker+"_STEP2") {
-			foundStep1 = true
-		}
-		if event.Step == "eBPF smoke step 2" && strings.Contains(event.Command, ebpfSmokeMarker+"_STEP2") {
-			foundStep2 = true
+		switch event.Kind {
+		case collector.EventKindProcessExec:
+			if event.Step == "eBPF smoke" && strings.Contains(event.Command, ebpfSmokeMarker) && !strings.Contains(event.Command, ebpfSmokeMarker+"_STEP2") {
+				foundStep1Exec = true
+			}
+			if event.Step == "eBPF smoke step 2" && strings.Contains(event.Command, ebpfSmokeMarker+"_STEP2") {
+				foundStep2Exec = true
+			}
+		case collector.EventKindFileAccess:
+			if event.Step != "eBPF smoke step 2" {
+				continue
+			}
+			if event.Path == "/etc/passwd" && event.Access == collector.FileAccessRead && event.Scope == collector.FileScopeSensitiveSystem {
+				foundPasswdRead = true
+			}
+			if event.Path == "/root/.ssh/id_rsa" && event.Access == collector.FileAccessRead && event.Scope == collector.FileScopeSensitiveCredential {
+				foundSSHRead = true
+			}
+			if event.Path == "/opt/limier-ebpf-write" && event.Access == collector.FileAccessWrite && event.Scope == collector.FileScopeOutsideWorkspaceWrite {
+				foundOptWrite = true
+			}
+		case collector.EventKindNetworkConnect:
+			if event.Step != "eBPF smoke step 2" {
+				continue
+			}
+			if event.Protocol == "tcp" && event.Address == "198.51.100.1" && event.Port == 4444 && event.Scope == collector.NetworkScopeExternal {
+				foundExternalTCP = true
+			}
+			if event.Protocol == "tcp" && event.Address == "169.254.169.254" && event.Port == 80 && event.Scope == collector.NetworkScopeMetadata {
+				foundMetadataTCP = true
+			}
+			if event.Protocol == "udp" && event.Address == "198.51.100.2" && event.Port == 53 && event.Scope == collector.NetworkScopeDNS {
+				foundDNSUDP = true
+			}
 		}
 	}
-	if !foundStep1 || !foundStep2 {
+	if !foundStep1Exec || !foundStep2Exec {
 		t.Fatalf("captured events = %#v (steps = %#v), want process.exec events for both steps", result.Events, result.Steps)
+	}
+	if !foundPasswdRead || !foundSSHRead || !foundOptWrite {
+		t.Fatalf("captured events = %#v, want file.access events (passwd=%t ssh=%t opt_write=%t)", result.Events, foundPasswdRead, foundSSHRead, foundOptWrite)
+	}
+	if !foundExternalTCP || !foundMetadataTCP || !foundDNSUDP {
+		t.Fatalf("captured events = %#v, want network.connect events (external_tcp=%t metadata_tcp=%t dns_udp=%t)", result.Events, foundExternalTCP, foundMetadataTCP, foundDNSUDP)
 	}
 	if result.EventsPath == "" {
 		t.Fatal("EventsPath is empty after capturing eBPF events")
