@@ -70,6 +70,9 @@ Current findings you are most likely to write rules for include:
 - `new_process_exec`
 - `missing_process_exec`
 - `process_exec_count_changed`
+- `new_network_connect`
+- `new_sensitive_file_access`
+- `new_file_write_outside_workspace`
 - `candidate_failed_or_diverged`
 - `step_exit_code_changed`
 - `step_stdout_changed`

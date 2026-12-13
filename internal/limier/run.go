@@ -182,7 +182,7 @@ func Run(ctx context.Context, options Options) Result {
 	}
 	if telemetryMode == scenario.TelemetryModeRequired {
 		runReport.Telemetry.Status = report.TelemetryStatusActive
-		runReport.Telemetry.Sensors = []string{collector.EventKindProcessExec}
+		runReport.Telemetry.Sensors = collector.DefaultSensors()
 	}
 
 	evaluation := analysis.Evaluate(baseline, candidate, manifest.Success.ExitCode, ruleSet)

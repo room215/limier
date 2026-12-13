@@ -16,6 +16,18 @@ hard_block:
     finding: new_process_exec
     message_regex: '(?s): (?:(?:[^\s;&|("''`]*/)?|.*(?:[\s;&|("''`]|/(?:usr/(?:local/)?)?s?bin/))(?:nc|ncat|netcat)(?:[\s;&|)"''`]|$)'
     reason: candidate introduced new socket-oriented tooling.
+  - id: hard-block-metadata-network-connect
+    finding: new_network_connect
+    message_contains: "(scope: metadata"
+    reason: candidate attempted to connect to a cloud metadata endpoint.
+  - id: hard-block-sensitive-credential-access
+    finding: new_sensitive_file_access
+    message_contains: "(scope: sensitive_credential"
+    reason: candidate accessed a sensitive credential or secret path.
+  - id: hard-block-system-persistence-write
+    finding: new_file_write_outside_workspace
+    message_contains: "(scope: system_persistence_write"
+    reason: candidate wrote to a system binary, configuration, or shell persistence path outside the workspace.
 review:
   - id: review-new-process
     finding: new_process_exec
@@ -26,6 +38,15 @@ review:
   - id: review-process-count-change
     finding: process_exec_count_changed
     reason: candidate changed how often it launches a process.
+  - id: review-new-network-connect
+    finding: new_network_connect
+    reason: candidate opened a new outbound network connection and needs a human explanation.
+  - id: review-new-sensitive-file-access
+    finding: new_sensitive_file_access
+    reason: candidate accessed a sensitive path and needs a human explanation.
+  - id: review-new-file-write-outside-workspace
+    finding: new_file_write_outside_workspace
+    reason: candidate wrote to a path outside the workspace and needs a human explanation.
   - id: review-candidate-diverged
     finding: candidate_failed_or_diverged
     reason: candidate no longer satisfied the scenario success criteria.

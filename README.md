@@ -11,9 +11,9 @@ Limier is a fixture-based dependency behavior review tool. It compares a baselin
 - `block`
 - `rerun`
 
-Limier is intentionally narrow. It is for suspicious or exploit-like dependency behavior such as new process execution, unexpected shelling out, changed install-time behavior, or other observable runtime drift. It is not a general application security scanner and it does not try to find `SQLi`, `XSS`, CSRF, or broad secure-coding flaws in the fixture itself.
+Limier is intentionally narrow. It is for suspicious or exploit-like dependency behavior such as new process execution, unexpected shelling out, outbound network connections, sensitive file reads or writes outside the workspace, changed install-time behavior, or other observable runtime drift. It is not a general application security scanner and it does not try to find `SQLi`, `XSS`, CSRF, or broad secure-coding flaws in the fixture itself.
 
-Kernel telemetry is Linux-only and currently requires `bpftrace`. Telemetry defaults to `required`; if Limier cannot start or complete capture, the run becomes inconclusive so process-coverage gaps are never hidden. Use `telemetry.mode: off` for an output-only comparison that always requires human review.
+Kernel telemetry is Linux-only and currently requires `bpftrace`, capturing cgroup-scoped `process.exec`, `network.connect`, and `file.access` events. Telemetry defaults to `required`; if Limier cannot start or complete capture, the run becomes inconclusive so telemetry coverage gaps are never hidden. Use `telemetry.mode: off` for an output-only comparison that always requires human review.
 
 ## Documentation
 

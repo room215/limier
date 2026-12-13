@@ -50,9 +50,16 @@ type corpusStep struct {
 }
 
 type corpusEvent struct {
-	Kind    string `yaml:"kind"`
-	Step    string `yaml:"step"`
-	Command string `yaml:"command"`
+	Kind     string `yaml:"kind"`
+	Step     string `yaml:"step"`
+	Command  string `yaml:"command"`
+	Process  string `yaml:"process"`
+	Protocol string `yaml:"protocol"`
+	Address  string `yaml:"address"`
+	Port     int    `yaml:"port"`
+	Path     string `yaml:"path"`
+	Access   string `yaml:"access"`
+	Scope    string `yaml:"scope"`
 }
 
 func TestPhaseSevenValidationCorpus(t *testing.T) {
@@ -145,9 +152,16 @@ func buildCorpusSide(caseName string, sideName string, side corpusSide) report.S
 		events := make([]collector.Event, 0, len(run.Events))
 		for _, event := range run.Events {
 			events = append(events, collector.Event{
-				Kind:    event.Kind,
-				Step:    event.Step,
-				Command: event.Command,
+				Kind:     event.Kind,
+				Step:     event.Step,
+				Command:  event.Command,
+				Process:  event.Process,
+				Protocol: event.Protocol,
+				Address:  event.Address,
+				Port:     event.Port,
+				Path:     event.Path,
+				Access:   event.Access,
+				Scope:    event.Scope,
 			})
 		}
 
