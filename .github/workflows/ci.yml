@@ -222,13 +222,53 @@ jobs:
             any(.rule_hits[]; .category == "hard_block" and .rule_id == "hard-block-sensitive-credential-access")
           ' "$out/report.json"
 
+      - name: E2E ci github git-diff discovery without Dependabot metadata
+        run: |
+          set -euo pipefail
+          repo="$RUNNER_TEMP/e2e-git-diff/repo"
+          event="$RUNNER_TEMP/e2e-git-diff/event.json"
+          out="$RUNNER_TEMP/e2e-git-diff/out"
+          mkdir -p "$repo"
+          git -C "$repo" init -q
+          git -C "$repo" config user.email limier@example.test
+          git -C "$repo" config user.name "Limier CI"
+          printf '{"dependencies":{"left-pad":"1.0.0"}}\n' > "$repo/package.json"
+          git -C "$repo" add package.json
+          git -C "$repo" commit -q -m base
+          base_sha="$(git -C "$repo" rev-parse HEAD)"
+          printf '{"dependencies":{"left-pad":"1.1.0"}}\n' > "$repo/package.json"
+          git -C "$repo" add package.json
+          git -C "$repo" commit -q -m "bump left-pad"
+          printf '{"pull_request":{"number":12,"user":{"login":"developer"},"base":{"sha":"%s"}}}\n' "$base_sha" > "$event"
+          sudo env GITHUB_EVENT_PATH="$event" "$RUNNER_TEMP/limier" ci github \
+            --repo "$repo" \
+            --output-dir "$out" \
+            --telemetry-mode required \
+            --dependency-files-changed true
+          jq -e '
+            .status == "ran" and
+            .discovery_source == "git_diff" and
+            .operator_recommendation == "good_to_go" and
+            .ecosystem == "npm" and
+            .package == "left-pad" and
+            .current_version == "1.0.0" and
+            .candidate_version == "1.1.0" and
+            .pr_number == 12
+          ' "$out/status.json"
+          jq -e '
+            .operator_recommendation == "good_to_go" and
+            .telemetry.status == "active" and
+            .baseline.stable == true and
+            .candidate.stable == true
+          ' "$out/report.json"
+
       - name: Dump E2E diagnostics on failure
         if: failure()
         run: |
-          for dir in "$RUNNER_TEMP/e2e-npm-good" "$RUNNER_TEMP/e2e-pip-good" "$RUNNER_TEMP/e2e-inproc/out"; do
+          for dir in "$RUNNER_TEMP/e2e-npm-good" "$RUNNER_TEMP/e2e-pip-good" "$RUNNER_TEMP/e2e-inproc/out" "$RUNNER_TEMP/e2e-git-diff/out"; do
             if [ -d "$dir" ]; then
               echo "=== $dir ==="
-              for f in summary.md report.json; do
+              for f in status.json summary.md report.json; do
                 if [ -f "$dir/$f" ]; then
                   echo "--- $dir/$f ---"
                   cat "$dir/$f"
