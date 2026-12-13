@@ -382,6 +382,13 @@ func TestClassifyFileAccess(t *testing.T) {
 			wantKeep: false,
 		},
 		{
+			name:     "runc oom_score_adj write ignored",
+			path:     "/proc/self/oom_score_adj",
+			flags:    writeFlags,
+			workdir:  "/workspace",
+			wantKeep: false,
+		},
+		{
 			name:     "shared library read ignored",
 			path:     "/usr/lib/x86_64-linux-gnu/libc.so.6",
 			flags:    readFlags,

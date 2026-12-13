@@ -58,7 +58,7 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 		"echo ok > /opt/limier-ebpf-write",
 		"busybox nc -w 1 198.51.100.1 4444 </dev/null >/dev/null 2>&1 || true",
 		"busybox nc -w 1 169.254.169.254 80 </dev/null >/dev/null 2>&1 || true",
-		"busybox nslookup example.invalid 198.51.100.2 >/dev/null 2>&1 || true",
+		"busybox nslookup example.invalid 127.0.0.1 >/dev/null 2>&1 || true",
 	}, "; ")
 
 	result, err := NewManager("docker").Run(ctx, RunRequest{
@@ -111,6 +111,9 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 				foundStep2Exec = true
 			}
 		case collector.EventKindFileAccess:
+			if event.Step == "eBPF smoke" {
+				t.Fatalf("unexpected file.access noise in step 1 (runc bootstrap should be filtered): %#v", event)
+			}
 			if event.Step != "eBPF smoke step 2" {
 				continue
 			}
@@ -133,7 +136,7 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 			if event.Protocol == "tcp" && event.Address == "169.254.169.254" && event.Port == 80 && event.Scope == collector.NetworkScopeMetadata {
 				foundMetadataTCP = true
 			}
-			if event.Protocol == "udp" && event.Address == "198.51.100.2" && event.Port == 53 && event.Scope == collector.NetworkScopeDNS {
+			if event.Protocol == "udp" && event.Address == "127.0.0.1" && event.Port == 53 && event.Scope == collector.NetworkScopeDNS {
 				foundDNSUDP = true
 			}
 		}

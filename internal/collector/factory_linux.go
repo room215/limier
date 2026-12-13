@@ -58,15 +58,22 @@ const (
 
 type probeConfig struct {
 	execMode         execProbeMode
-	hasNetIPv4       bool
-	hasNetIPv6       bool
+	hasTCPv4         bool
+	hasTCPv6         bool
+	hasUDPConn4      bool
+	hasUDPConn6      bool
+	hasUDPSend4      bool
+	hasUDPSend6      bool
 	fileMode         fileProbeMode
 	hasOpenKprobe    bool
 	hasOpenat2Kprobe bool
 }
 
 func (p probeConfig) summary() string {
-	return fmt.Sprintf("exec=%s net4=%t net6=%t file=%s open=%t openat2=%t", p.execMode, p.hasNetIPv4, p.hasNetIPv6, p.fileMode, p.hasOpenKprobe, p.hasOpenat2Kprobe)
+	return fmt.Sprintf(
+		"exec=%s tcp4=%t tcp6=%t udpconn4=%t udpconn6=%t udpsend4=%t udpsend6=%t file=%s open=%t openat2=%t",
+		p.execMode, p.hasTCPv4, p.hasTCPv6, p.hasUDPConn4, p.hasUDPConn6, p.hasUDPSend4, p.hasUDPSend6, p.fileMode, p.hasOpenKprobe, p.hasOpenat2Kprobe,
+	)
 }
 
 type bpftraceFactory struct{}
@@ -92,21 +99,22 @@ type bpftraceSession struct {
 	stdoutDone  chan struct{}
 	readyCh     chan struct{}
 
-	mu             sync.Mutex
-	readyOnce      sync.Once
-	readyWall      time.Time
-	readyNsecs     int64
-	hasReadyTS     bool
-	capturing      bool
-	activeStep     string
-	stepEvents     []Event
-	unmatchedLines []string
-	syncToken      string
-	syncCh         chan struct{}
-	stepSynced     bool
-	stdoutErr      error
-	waitErr        error
-	closed         bool
+	mu               sync.Mutex
+	readyOnce        sync.Once
+	readyWall        time.Time
+	readyNsecs       int64
+	hasReadyTS       bool
+	capturing        bool
+	stepShellStarted bool
+	activeStep       string
+	stepEvents       []Event
+	unmatchedLines   []string
+	syncToken        string
+	syncCh           chan struct{}
+	stepSynced       bool
+	stdoutErr        error
+	waitErr          error
+	closed           bool
 }
 
 type bpftraceStepCapture struct {
@@ -427,6 +435,7 @@ func (s *bpftraceSession) beginStep(stepName string) {
 	defer s.mu.Unlock()
 
 	s.capturing = true
+	s.stepShellStarted = false
 	s.activeStep = stepName
 	s.stepEvents = nil
 	s.syncToken = ""
@@ -610,6 +619,19 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 						close(s.syncCh)
 						s.syncCh = nil
 					}
+					s.mu.Unlock()
+					continue
+				}
+				if event.Kind == EventKindProcessExec && !isRuncInitExec(event) {
+					s.stepShellStarted = true
+				}
+				// Suppress runc's own UID lookup of /etc/passwd during container exec bootstrap
+				// or sync-barrier teardown so it cannot mask a package reading /etc/passwd inside the step.
+				if event.Kind == EventKindFileAccess &&
+					event.Path == "/etc/passwd" &&
+					event.Access == FileAccessRead &&
+					event.Process == "runc:[2:INIT]" &&
+					(!s.stepShellStarted || s.syncToken != "") {
 					s.mu.Unlock()
 					continue
 				}
@@ -835,6 +857,10 @@ func sanitizeProcessName(raw string) string {
 	return strings.TrimSpace(cleaned)
 }
 
+func isRuncInitExec(event Event) bool {
+	return strings.HasPrefix(event.Executable, "/proc/self/fd/") && strings.Contains(event.Command, "[argv: runc init]")
+}
+
 func formatExecCommand(executable string, argv string) string {
 	if executable == "" {
 		return argv
@@ -889,8 +915,12 @@ func detectProbeConfig() probeConfig {
 		}
 	}
 
-	cfg.hasNetIPv4 = kernelHasSymbols("tcp_v4_connect", "ip4_datagram_connect", "udp_sendmsg")
-	cfg.hasNetIPv6 = kernelHasSymbols("tcp_v6_connect", "ip6_datagram_connect", "udpv6_sendmsg")
+	cfg.hasTCPv4 = kernelHasSymbols("tcp_v4_connect")
+	cfg.hasTCPv6 = kernelHasSymbols("tcp_v6_connect")
+	cfg.hasUDPConn4 = kernelHasSymbols("ip4_datagram_connect")
+	cfg.hasUDPConn6 = kernelHasSymbols("ip6_datagram_connect")
+	cfg.hasUDPSend4 = kernelHasSymbols("udp_sendmsg")
+	cfg.hasUDPSend6 = kernelHasSymbols("udpv6_sendmsg")
 
 	switch {
 	case kernelHasSymbols("do_filp_open"):
@@ -1037,7 +1067,7 @@ tracepoint:syscalls:sys_enter_execveat
 func buildNetworkProbes(cgroupPath string, eventMarker string, probes probeConfig) string {
 	var sections []string
 
-	if probes.hasNetIPv4 {
+	if probes.hasTCPv4 {
 		sections = append(sections, fmt.Sprintf(`kprobe:tcp_v4_connect
 /cgroup == cgroupid(%q)/
 {
@@ -1051,9 +1081,11 @@ func buildNetworkProbes(cgroupPath string, eventMarker string, probes probeConfi
       }
     }
   }
-}
+}`, cgroupPath, eventMarker))
+	}
 
-kprobe:ip4_datagram_connect
+	if probes.hasUDPConn4 {
+		sections = append(sections, fmt.Sprintf(`kprobe:ip4_datagram_connect
 /cgroup == cgroupid(%q)/
 {
   if (arg1 != 0) {
@@ -1066,9 +1098,11 @@ kprobe:ip4_datagram_connect
       }
     }
   }
-}
+}`, cgroupPath, eventMarker))
+	}
 
-kprobe:udp_sendmsg
+	if probes.hasUDPSend4 {
+		sections = append(sections, fmt.Sprintf(`kprobe:udp_sendmsg
 /cgroup == cgroupid(%q)/
 {
   if (arg1 != 0) {
@@ -1084,10 +1118,10 @@ kprobe:udp_sendmsg
       }
     }
   }
-}`, cgroupPath, eventMarker, cgroupPath, eventMarker, cgroupPath, eventMarker))
+}`, cgroupPath, eventMarker))
 	}
 
-	if probes.hasNetIPv6 {
+	if probes.hasTCPv6 {
 		sections = append(sections, fmt.Sprintf(`kprobe:tcp_v6_connect
 /cgroup == cgroupid(%q)/
 {
@@ -1101,9 +1135,11 @@ kprobe:udp_sendmsg
       }
     }
   }
-}
+}`, cgroupPath, eventMarker))
+	}
 
-kprobe:ip6_datagram_connect
+	if probes.hasUDPConn6 {
+		sections = append(sections, fmt.Sprintf(`kprobe:ip6_datagram_connect
 /cgroup == cgroupid(%q)/
 {
   if (arg1 != 0) {
@@ -1116,9 +1152,11 @@ kprobe:ip6_datagram_connect
       }
     }
   }
-}
+}`, cgroupPath, eventMarker))
+	}
 
-kprobe:udpv6_sendmsg
+	if probes.hasUDPSend6 {
+		sections = append(sections, fmt.Sprintf(`kprobe:udpv6_sendmsg
 /cgroup == cgroupid(%q)/
 {
   if (arg1 != 0) {
@@ -1134,7 +1172,7 @@ kprobe:udpv6_sendmsg
       }
     }
   }
-}`, cgroupPath, eventMarker, cgroupPath, eventMarker, cgroupPath, eventMarker))
+}`, cgroupPath, eventMarker))
 	}
 
 	if len(sections) == 0 {
