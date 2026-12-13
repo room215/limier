@@ -46,7 +46,7 @@ Supported ecosystems today:
 
 ## `limier ci github`
 
-Use this in GitHub Actions wrappers. It reads Dependabot metadata from environment variables, applies CI defaults, writes rendered outputs, and exits according to `--fail-on`.
+Use this in GitHub Actions wrappers. It discovers dependency upgrades from explicit overrides, single-package Dependabot metadata, or directly from manifest/lockfile git diffs (for manual PRs, Renovate PRs, and grouped Dependabot PRs), applies CI defaults, writes rendered outputs, and exits according to `--fail-on`.
 
 ```sh
 limier ci github \
@@ -56,7 +56,7 @@ limier ci github \
 
 The command writes:
 
-- `out/limier/report.json` when Limier runs
+- `out/limier/report.json` when Limier runs a single upgrade (grouped PRs with multiple upgrades write per-upgrade reports under `out/limier/updates/<index>-<ecosystem>-<package>/report.json`)
 - `out/limier/summary.md`
 - `out/limier/build-summary.md`
 - `out/limier/comment.md`
@@ -71,10 +71,16 @@ Flags:
 - `--fixture`, `--scenario`, `--rules`: optional path or preset overrides
 - `--telemetry-mode`: optional telemetry override, either `required` or `off`
 - `--dependency-files-changed`: whether dependency-relevant files changed, one of `true`, `false`, or `unknown`
+- `--repo`: path to the Git repository for manifest/lockfile diff inspection (defaults to `LIMIER_CI_REPO` or `.`)
+- `--base-ref`: base Git ref or SHA for manifest/lockfile diff inspection (defaults to `LIMIER_CI_BASE_REF`, then `pull_request.base.sha` from `GITHUB_EVENT_PATH`)
+- `--head-ref`: head Git ref or SHA for manifest/lockfile diff inspection (defaults to `LIMIER_CI_HEAD_REF` or `HEAD`)
+- `--max-updates`: maximum number of dependency upgrades to evaluate in a grouped PR, default `10` (additional upgrades trigger `needs_review`)
 
-`--dependency-files-changed` can also be supplied with `LIMIER_CI_DEPENDENCY_FILES_CHANGED`. When no dependency metadata is available, Limier only returns `not_applicable` if this signal is `false`. A `true` or missing/`unknown` signal returns `needs_review` so dependency-file pull requests do not pass as unrelated changes.
+When explicit overrides and single-package Dependabot metadata are absent (or when Dependabot opens a grouped PR), Limier inspects the git diff between `--base-ref` and `--head-ref` across `npm` (`package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`), `pip` (`requirements*.txt`, `pyproject.toml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`), and `cargo` (`Cargo.toml`, `Cargo.lock`). Added dependencies, non-registry/git/path specs, registry config or policy file edits, and unsupported ecosystems always floor the recommendation at `needs_review`.
 
-When dependency metadata is complete, the GitHub CI integration has generic default presets for `npm`, `pip`, and `cargo`. Pass `--fixture` and `--scenario` when your project needs a richer, project-specific behavioral check.
+`--dependency-files-changed` can also be supplied with `LIMIER_CI_DEPENDENCY_FILES_CHANGED`. When no dependency metadata or base ref is available, Limier only returns `not_applicable` if this signal is `false` (or if the git diff contains no dependency-relevant files). A `true` or missing/`unknown` signal without comparable upgrades returns `needs_review` so dependency-file pull requests do not pass as unrelated changes.
+
+When dependency upgrades are resolved, the GitHub CI integration has generic default presets for `npm`, `pip`, and `cargo`. Pass `--fixture` and `--scenario` when your project needs a richer, project-specific behavioral check.
 
 ## `limier inspect`
 

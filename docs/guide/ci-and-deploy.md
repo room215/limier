@@ -30,7 +30,7 @@ Use raw `limier run`, `limier ci github`, and `limier render` when you are build
 
 ## `limier ci github`
 
-`limier ci github` is the CI-oriented command that GitHub wrappers call. It reads dependency metadata from flags or environment variables, decides whether Limier can safely run, writes CI-facing artifacts, and exits according to policy.
+`limier ci github` is the CI-oriented command that GitHub wrappers call. It discovers dependency upgrades from explicit overrides, single-package Dependabot metadata, or directly from manifest/lockfile git diffs (supporting manual developer PRs, Renovate PRs, and grouped Dependabot PRs), decides whether Limier can safely run, writes CI-facing artifacts, and exits according to policy.
 
 By default, it fails the job for `block` and `rerun` recommendations:
 
@@ -46,45 +46,47 @@ That means an inconclusive run does not pass as safe. A `needs_review` result wr
 
 - `build-summary.md`: Markdown designed for `$GITHUB_STEP_SUMMARY`
 - `comment.md`: Markdown suitable for a pull request comment
-- `status.json`: machine-readable status, recommendation, paths, metadata, and policy exit code
+- `status.json`: machine-readable status, recommendation, discovery source, per-update results (when multiple upgrades are reviewed), paths, metadata, and policy exit code
 - `summary.md`: the human-readable Limier summary
-- `report.json`: the full structured report when Limier actually runs
-- `evidence/`: raw stdout, stderr, and event evidence when Limier actually runs
+- `report.json`: the full structured report when Limier evaluates a single upgrade
+- `evidence/`: raw stdout, stderr, and event evidence for single-upgrade runs
+- `updates/<index>-<ecosystem>-<package>/`: per-upgrade `report.json`, `summary.md`, and `evidence/` when a grouped PR contains multiple upgrades
 - `pr.txt`: the pull request number when GitHub event data is available
 
 The command renders `build-summary.md`, `comment.md`, and `status.json` even when Limier skips the behavioral diff. That lets a wrapper publish a clear result for `not_applicable`, `needs_review`, and `rerun` paths.
 
 `comment.md` is only an artifact. `limier ci github` does not post comments, label pull requests, approve changes, or merge anything.
 
-## Metadata Contract
+## Metadata And Git Diff Discovery
 
-The command accepts dependency metadata from flags or environment variables.
+`limier ci github` resolves upgrades in priority order:
 
-Use these neutral variables when your own classifier provides the metadata:
-
-- `LIMIER_CI_ECOSYSTEM`
-- `LIMIER_CI_PACKAGE` or `LIMIER_CI_DEPENDENCY_NAMES`
-- `LIMIER_CI_CURRENT` or `LIMIER_CI_PREVIOUS_VERSION`
-- `LIMIER_CI_CANDIDATE` or `LIMIER_CI_NEW_VERSION`
-- `LIMIER_CI_DEPENDENCY_FILES_CHANGED`
-
-For Dependabot pull requests, pass the `dependabot/fetch-metadata` outputs through the environment:
-
-- `DEPENDABOT_METADATA_OUTCOME`
-- `DEPENDABOT_PACKAGE_ECOSYSTEM`
-- `DEPENDABOT_DEPENDENCY_NAMES`
-- `DEPENDABOT_PREVIOUS_VERSION`
-- `DEPENDABOT_NEW_VERSION`
+1. **Explicit overrides** from CLI flags or neutral environment variables:
+   - `LIMIER_CI_ECOSYSTEM`
+   - `LIMIER_CI_PACKAGE` or `LIMIER_CI_DEPENDENCY_NAMES`
+   - `LIMIER_CI_CURRENT` or `LIMIER_CI_PREVIOUS_VERSION`
+   - `LIMIER_CI_CANDIDATE` or `LIMIER_CI_NEW_VERSION`
+2. **Single-package Dependabot metadata** from `dependabot/fetch-metadata`:
+   - `DEPENDABOT_METADATA_OUTCOME`
+   - `DEPENDABOT_PACKAGE_ECOSYSTEM`
+   - `DEPENDABOT_DEPENDENCY_NAMES`
+   - `DEPENDABOT_PREVIOUS_VERSION`
+   - `DEPENDABOT_NEW_VERSION`
+3. **Manifest and lockfile git diff inspection** when single-package metadata is absent (manual PRs, Renovate PRs) or grouped (multiple Dependabot packages):
+   - Uses `--base-ref` / `LIMIER_CI_BASE_REF` (defaulting to `pull_request.base.sha` from `GITHUB_EVENT_PATH`) and `--head-ref` / `LIMIER_CI_HEAD_REF` (defaulting to `HEAD`) against `--repo` / `LIMIER_CI_REPO` (default `.`).
+   - Supports `npm` (`package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`), `pip` (`requirements*.txt`, `pyproject.toml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`), and `cargo` (`Cargo.toml`, `Cargo.lock`).
+   - Evaluates up to `--max-updates` (default `10`) comparable upgrades and aggregates verdicts by severity (`block > rerun > needs_review > good_to_go`).
+   - Fails safe to `needs_review` for added dependencies, non-registry/git/path specs, registry config or `.limier/` policy edits, unsupported ecosystems, or changes exceeding `--max-updates`. Fails closed to `rerun` if the base commit is missing from the local checkout history (use `fetch-depth: 0` or fetch the PR base SHA).
 
 `DEPENDABOT_METADATA_OUTCOME` should be the step outcome from `dependabot/fetch-metadata`. If metadata lookup fails on a Dependabot-authored pull request, `limier ci github` returns `rerun` so the failure is visible instead of silently passing.
 
 `LIMIER_CI_DEPENDENCY_FILES_CHANGED` should be `true`, `false`, or `unknown`:
 
 - `false`: Limier writes `not_applicable` and exits successfully
-- `true`: missing dependency metadata becomes `needs_review`
-- `unknown` or unset: missing dependency metadata becomes `needs_review`
+- `true`: triggers git diff inspection when a base ref is available; otherwise becomes `needs_review`
+- `unknown` or unset: falls back to git diff inspection when a base ref is available; otherwise becomes `needs_review`
 
-When dependency metadata is complete, the GitHub CI integration has generic default presets for `npm`, `pip`, and `cargo`. Pass `--fixture` and `--scenario` when your project needs a richer, project-specific behavioral check.
+When dependency upgrades are resolved, the GitHub CI integration has generic default presets for `npm`, `pip`, and `cargo`. Pass `--fixture` and `--scenario` when your project needs a richer, project-specific behavioral check.
 
 ## Custom CI Integrations
 

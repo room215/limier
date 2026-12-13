@@ -58,7 +58,7 @@ For pull request dependency review, use the packaged action after checking out t
 - uses: room215/limier-action@v1
 ```
 
-The action runs `limier ci github`, maps Dependabot metadata, publishes the build summary, and uploads `out/limier` as an artifact.
+The action runs `limier ci github` — reading Dependabot metadata or parsing manifest/lockfile git diffs directly for manual, Renovate, and grouped Dependabot pull requests — publishes the build summary, and uploads `out/limier` as an artifact.
 
 ## Development
 
