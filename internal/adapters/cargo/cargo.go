@@ -350,17 +350,29 @@ func resolveInstalledVersion(document cargoMetadataDocument, dependency string) 
 
 		rootNode, ok := nodeByID[rootID]
 		if ok {
+			normalizedTarget := normalizeDependencyName(dependency)
+			byPkgName := map[string]struct{}{}
+			byDepName := map[string]struct{}{}
 			for _, dep := range rootNode.Deps {
-				if normalizeDependencyName(dep.Name) != normalizeDependencyName(dependency) {
-					continue
-				}
-
 				pkg, ok := packageByID[dep.Pkg]
 				if !ok || strings.TrimSpace(pkg.Version) == "" {
-					break
+					continue
 				}
-
-				return pkg.Version, nil
+				if normalizeDependencyName(pkg.Name) == normalizedTarget {
+					byPkgName[pkg.Version] = struct{}{}
+				} else if normalizeDependencyName(dep.Name) == normalizedTarget {
+					byDepName[pkg.Version] = struct{}{}
+				}
+			}
+			for _, matches := range []map[string]struct{}{byPkgName, byDepName} {
+				if len(matches) == 1 {
+					for version := range matches {
+						return version, nil
+					}
+				}
+				if len(matches) > 1 {
+					return "", fmt.Errorf("installed Cargo package %q resolved to multiple direct dependency versions in metadata", dependency)
+				}
 			}
 		}
 	}

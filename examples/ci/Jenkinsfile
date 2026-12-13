@@ -6,11 +6,13 @@ pipeline {
       steps {
         sh '''
           docker run --rm \
-            -v "$PWD:/work" \
+            -v "$PWD:$PWD" \
             -v /var/run/docker.sock:/var/run/docker.sock \
-            -w /work \
+            -w "$PWD" \
+            -e LIMIER_WORKSPACE_DIR="$PWD/.limier-tmp" \
+            -e LIMIER_TELEMETRY_MODE=off \
             golang:1.26 \
-            sh -lc 'apt-get update && apt-get install -y docker.io && sh ./examples/ci/run-sample.sh'
+            sh -lc 'apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker.io && sh ./examples/ci/run-sample.sh'
         '''
       }
       post {

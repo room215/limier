@@ -10,8 +10,10 @@ limier:
     DOCKER_HOST: tcp://docker:2375
     DOCKER_TLS_CERTDIR: ""
   script:
-    - apt-get update && apt-get install -y docker.io
-    - LIMIER_RENDER_FORMAT=gitlab-note LIMIER_RENDER_OUTPUT=out/limier/gitlab-note.md sh ./examples/ci/run-sample.sh
+    - apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends docker.io
+    # Remote DinD containers do not share host cgroup/eBPF access or container-local /tmp mounts.
+    # Use output-only mode and ensure the workspace directory is visible to the Docker daemon.
+    - LIMIER_TELEMETRY_MODE=off LIMIER_RENDER_FORMAT=gitlab-note LIMIER_RENDER_OUTPUT=out/limier/gitlab-note.md sh ./examples/ci/run-sample.sh
   artifacts:
     when: always
     paths:

@@ -9,11 +9,11 @@ import (
 const EventKindProcessExec = "process.exec"
 
 type Event struct {
-	Kind      string    `json:"kind"`
-	Step      string    `json:"step,omitempty"`
-	Command   string    `json:"command,omitempty"`
-	ExitCode  *int      `json:"exit_code,omitempty"`
-	Timestamp time.Time `json:"timestamp"`
+	Kind       string    `json:"kind"`
+	Step       string    `json:"step,omitempty"`
+	Executable string    `json:"executable,omitempty"`
+	Command    string    `json:"command,omitempty"`
+	Timestamp  time.Time `json:"timestamp"`
 }
 
 type RunContext struct {
@@ -23,9 +23,8 @@ type RunContext struct {
 
 type StepContext struct {
 	Name                string
-	Intent              string
-	Command             string
 	ContainerCgroupPath string
+	KeepAlive           bool
 }
 
 type Factory interface {
@@ -34,10 +33,19 @@ type Factory interface {
 
 type RunCollector interface {
 	StartStepCapture(context.Context, StepContext) (StepCapture, error)
+	Close(context.Context) error
 }
 
 type StepCapture interface {
 	Finish(context.Context) ([]Event, error)
+}
+
+// SyncableStepCapture is optionally implemented by persistent step captures that
+// support an explicit in-cgroup synchronization marker between consecutive steps.
+type SyncableStepCapture interface {
+	StepCapture
+	PrepareSync() string
+	WaitSync(context.Context) error
 }
 
 type CaptureError struct {

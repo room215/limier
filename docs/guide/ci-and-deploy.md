@@ -139,7 +139,7 @@ Release tags also publish a container image:
 ghcr.io/room215/limier:<version>
 ```
 
-When you run Limier from the container against a host Docker daemon, mount your repository at the same absolute path inside the container that it has on the host. That keeps fixture paths valid when Limier asks Docker to bind-mount them again.
+When you run Limier from the container against a host Docker daemon, mount your repository at the same absolute path inside the container that it has on the host, and set `LIMIER_WORKSPACE_DIR` to a directory inside that shared mount. That keeps temporary fixture workspaces visible to the host Docker daemon when Limier asks Docker to bind-mount them into review containers.
 
 Mounting `/var/run/docker.sock` gives the Limier container control over the host Docker daemon so it can create the review containers. Treat that as runner-level container control, not as a sandbox for untrusted pull request code.
 
@@ -149,6 +149,7 @@ docker run --rm \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$PWD:$PWD" \
   -w "$PWD" \
+  -e LIMIER_WORKSPACE_DIR="$PWD/.limier-tmp" \
   ghcr.io/room215/limier:<version> \
   run \
   --ecosystem npm \
@@ -158,6 +159,7 @@ docker run --rm \
   --fixture fixtures/npm-app \
   --scenario scenarios/npm.yml \
   --rules rules/default.yml \
+  --telemetry-mode off \
   --report out/limier/report.json \
   --summary out/limier/summary.md \
   --evidence out/limier/evidence

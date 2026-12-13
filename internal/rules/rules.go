@@ -1,8 +1,10 @@
 package rules
 
 import (
+	"bytes"
 	"fmt"
 	"os"
+	"regexp"
 	"strings"
 
 	"gopkg.in/yaml.v3"
@@ -20,7 +22,10 @@ type Rule struct {
 	Finding         string `yaml:"finding"`
 	Step            string `yaml:"step,omitempty"`
 	MessageContains string `yaml:"message_contains,omitempty"`
+	MessageRegex    string `yaml:"message_regex,omitempty"`
 	Reason          string `yaml:"reason,omitempty"`
+
+	compiledRegex *regexp.Regexp
 }
 
 func Load(path string) (File, error) {
@@ -30,7 +35,9 @@ func Load(path string) (File, error) {
 	}
 
 	var file File
-	if err := yaml.Unmarshal(data, &file); err != nil {
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&file); err != nil {
 		return File{}, fmt.Errorf("parse rules %q: %w", path, err)
 	}
 
@@ -41,7 +48,7 @@ func Load(path string) (File, error) {
 	return file, nil
 }
 
-func (f File) Validate() error {
+func (f *File) Validate() error {
 	var problems []string
 
 	if f.Version == 0 {
@@ -59,9 +66,11 @@ func (f File) Validate() error {
 		{category: "review", rules: f.Review},
 		{category: "suppress", rules: f.Suppress},
 	} {
-		for index, rule := range ruleset.rules {
+		for index := range ruleset.rules {
+			rule := &ruleset.rules[index]
 			prefix := fmt.Sprintf("%s[%d]", ruleset.category, index)
-			if strings.TrimSpace(rule.ID) == "" {
+			trimmedID := strings.TrimSpace(rule.ID)
+			if trimmedID == "" {
 				problems = append(problems, prefix+".id is required")
 			}
 
@@ -69,10 +78,19 @@ func (f File) Validate() error {
 				problems = append(problems, prefix+".finding is required")
 			}
 
-			if previous, ok := seen[rule.ID]; ok {
+			if previous, ok := seen[trimmedID]; ok && trimmedID != "" {
 				problems = append(problems, fmt.Sprintf("%s.id duplicates %s", prefix, previous))
-			} else if strings.TrimSpace(rule.ID) != "" {
-				seen[rule.ID] = prefix
+			} else if trimmedID != "" {
+				seen[trimmedID] = prefix
+			}
+
+			if strings.TrimSpace(rule.MessageRegex) != "" {
+				compiled, err := regexp.Compile(rule.MessageRegex)
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("%s.message_regex is invalid: %v", prefix, err))
+				} else {
+					rule.compiledRegex = compiled
+				}
 			}
 		}
 	}
@@ -82,4 +100,26 @@ func (f File) Validate() error {
 	}
 
 	return nil
+}
+
+func (r Rule) MatchMessage(message string) bool {
+	if strings.TrimSpace(r.MessageContains) != "" && !strings.Contains(message, r.MessageContains) {
+		return false
+	}
+
+	if strings.TrimSpace(r.MessageRegex) != "" {
+		re := r.compiledRegex
+		if re == nil {
+			var err error
+			re, err = regexp.Compile(r.MessageRegex)
+			if err != nil {
+				return false
+			}
+		}
+		if !re.MatchString(message) {
+			return false
+		}
+	}
+
+	return true
 }

@@ -35,26 +35,29 @@ jobs:
           go-version-file: go.mod
           cache: true
 
-      - name: Derive Go version for Docker build
-        id: go_version
+      - name: Derive build metadata
+        id: build_meta
         shell: bash
         run: |
           set -euo pipefail
-          version="$(awk '$1 == "go" { print $2; exit }' go.mod)"
-          if [ -z "$version" ]; then
+          go_version="$(awk '$1 == "go" { print $2; exit }' go.mod)"
+          if [ -z "$go_version" ]; then
             echo "failed to derive Go version from go.mod" >&2
             exit 1
           fi
-          echo "value=$version" >> "$GITHUB_OUTPUT"
+          revision="$(git rev-parse HEAD)"
+          echo "go_version=$go_version" >> "$GITHUB_OUTPUT"
+          echo "revision=$revision" >> "$GITHUB_OUTPUT"
 
       - name: Test
-        run: go test ./...
+        run: go test -race ./...
 
       - name: Build release archives
         shell: bash
         run: |
           set -euo pipefail
 
+          rm -rf dist
           mkdir -p dist
 
           build_target() {
@@ -62,35 +65,53 @@ jobs:
             local goarch="$2"
             local ext=""
             local archive_ext="tar.gz"
-            local binary_path="dist/${BINARY_NAME}"
+            local stage_dir="dist/.stage-${goos}-${goarch}"
 
             if [ "$goos" = "windows" ]; then
               ext=".exe"
               archive_ext="zip"
-              binary_path="${binary_path}${ext}"
             fi
 
+            local binary_name="${BINARY_NAME}${ext}"
+            local binary_path="${stage_dir}/${binary_name}"
             local archive_name="${BINARY_NAME}_${VERSION}_${goos}_${goarch}.${archive_ext}"
 
+            mkdir -p "${stage_dir}"
             echo "Building ${goos}/${goarch}"
             GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 \
-              go build -trimpath -ldflags "${LDFLAGS}" -o "${binary_path}" .
+              go build -trimpath -buildvcs=false -ldflags "${LDFLAGS}" -o "${binary_path}" .
 
             if [ "$goos" = "windows" ]; then
-              zip -j "dist/${archive_name}" "${binary_path}"
+              zip -q -j "dist/${archive_name}" "${binary_path}"
             else
-              tar -C dist -czf "dist/${archive_name}" "${BINARY_NAME}"
+              tar -C "${stage_dir}" -czf "dist/${archive_name}" "${binary_name}"
             fi
 
-            rm -f "${binary_path}"
+            rm -rf "${stage_dir}"
           }
 
-          build_target darwin amd64
-          build_target darwin arm64
-          build_target linux amd64
-          build_target linux arm64
-          build_target windows amd64
-          build_target windows arm64
+          pids=()
+          for target in \
+            "darwin amd64" \
+            "darwin arm64" \
+            "linux amd64" \
+            "linux arm64" \
+            "windows amd64" \
+            "windows arm64"; do
+            read -r goos goarch <<< "${target}"
+            build_target "${goos}" "${goarch}" &
+            pids+=("$!")
+          done
+
+          failed=0
+          for pid in "${pids[@]}"; do
+            if ! wait "${pid}"; then
+              failed=1
+            fi
+          done
+          if [ "${failed}" -ne 0 ]; then
+            exit 1
+          fi
 
           (
             cd dist
@@ -108,12 +129,6 @@ jobs:
             echo "embedded version mismatch: got '${actual_version}', want '${expected_version}'" >&2
             exit 1
           fi
-
-      - name: Set up QEMU
-        # docker/setup-qemu-action v3
-        uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130
-        with:
-          platforms: arm64
 
       - name: Set up Docker Buildx
         # docker/setup-buildx-action v3
@@ -140,7 +155,7 @@ jobs:
           labels: |
             org.opencontainers.image.version=${{ env.VERSION }}
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
-            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.revision=${{ steps.build_meta.outputs.revision }}
 
       - name: Build and publish container image
         id: docker_build
@@ -150,7 +165,7 @@ jobs:
           context: .
           file: ./Dockerfile
           build-args: |
-            GO_VERSION=${{ steps.go_version.outputs.value }}
+            GO_VERSION=${{ steps.build_meta.outputs.go_version }}
             VERSION=${{ env.VERSION }}
           platforms: linux/amd64,linux/arm64
           push: true

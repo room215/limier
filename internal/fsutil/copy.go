@@ -29,7 +29,20 @@ func (e *SymlinkError) Unwrap() error {
 	return ErrSymlinkUnsupported
 }
 
+type CopyOptions struct {
+	SkipTopLevelDirs []string
+}
+
 func CopyTree(src string, dst string) error {
+	return CopyTreeWithOptions(src, dst, CopyOptions{})
+}
+
+func CopyTreeWithOptions(src string, dst string, opts CopyOptions) error {
+	skipTopLevel := make(map[string]struct{}, len(opts.SkipTopLevelDirs))
+	for _, dir := range opts.SkipTopLevelDirs {
+		skipTopLevel[dir] = struct{}{}
+	}
+
 	return filepath.WalkDir(src, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -40,8 +53,13 @@ func CopyTree(src string, dst string) error {
 			return fmt.Errorf("compute relative path for %q: %w", path, err)
 		}
 
-		if rel != "." && entry.IsDir() && shouldSkip(entry.Name()) {
-			return filepath.SkipDir
+		if rel != "." && entry.IsDir() {
+			if shouldSkip(entry.Name()) {
+				return filepath.SkipDir
+			}
+			if _, ok := skipTopLevel[rel]; ok {
+				return filepath.SkipDir
+			}
 		}
 
 		if rel == "." {
@@ -50,7 +68,11 @@ func CopyTree(src string, dst string) error {
 				return err
 			}
 
-			return os.MkdirAll(dst, info.Mode())
+			return os.MkdirAll(dst, info.Mode().Perm()|0o700)
+		}
+
+		if entry.Type()&os.ModeSymlink != 0 {
+			return &SymlinkError{Path: path}
 		}
 
 		target := filepath.Join(dst, rel)
@@ -59,23 +81,15 @@ func CopyTree(src string, dst string) error {
 			return err
 		}
 
-		if entry.Type()&os.ModeSymlink != 0 {
-			return &SymlinkError{Path: path}
-		}
-
 		if entry.IsDir() {
-			return os.MkdirAll(target, info.Mode())
+			return os.MkdirAll(target, info.Mode().Perm()|0o700)
 		}
 
-		return copyFile(path, target, info.Mode())
+		return copyFile(path, target, info.Mode().Perm())
 	})
 }
 
 func copyFile(src string, dst string, mode fs.FileMode) error {
-	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
-		return fmt.Errorf("create directory for %q: %w", dst, err)
-	}
-
 	source, err := os.Open(src)
 	if err != nil {
 		return fmt.Errorf("open source file %q: %w", src, err)
@@ -86,10 +100,13 @@ func copyFile(src string, dst string, mode fs.FileMode) error {
 	if err != nil {
 		return fmt.Errorf("create target file %q: %w", dst, err)
 	}
-	defer target.Close()
 
 	if _, err := io.Copy(target, source); err != nil {
+		_ = target.Close()
 		return fmt.Errorf("copy %q to %q: %w", src, dst, err)
+	}
+	if err := target.Close(); err != nil {
+		return fmt.Errorf("close target file %q: %w", dst, err)
 	}
 
 	return nil
@@ -97,7 +114,7 @@ func copyFile(src string, dst string, mode fs.FileMode) error {
 
 func shouldSkip(name string) bool {
 	switch name {
-	case ".git", "node_modules", ".venv", ".limier-venv", "__pycache__":
+	case ".git", "node_modules", ".venv", ".limier-venv", "__pycache__", ".pytest_cache", ".mypy_cache":
 		return true
 	default:
 		return false

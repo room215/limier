@@ -12,7 +12,6 @@ import (
 const (
 	defaultRepeats                      = 2
 	defaultWorkdir                      = "/workspace"
-	defaultExitCode                     = 0
 	TelemetryModeRequired TelemetryMode = "required"
 	TelemetryModeOff      TelemetryMode = "off"
 )
@@ -87,10 +86,6 @@ func (m *Manifest) applyDefaults() {
 		m.Workdir = defaultWorkdir
 	}
 
-	if m.Success.ExitCode == 0 {
-		m.Success.ExitCode = defaultExitCode
-	}
-
 	if m.Env == nil {
 		m.Env = map[string]string{}
 	}
@@ -132,10 +127,16 @@ func (m Manifest) Validate() error {
 	}
 
 	installStepCount := 0
+	seenSteps := make(map[string]int, len(m.Steps))
 	for index, step := range m.Steps {
 		prefix := fmt.Sprintf("steps[%d]", index)
-		if strings.TrimSpace(step.Name) == "" {
+		trimmedName := strings.TrimSpace(step.Name)
+		if trimmedName == "" {
 			problems = append(problems, prefix+".name is required")
+		} else if previous, ok := seenSteps[trimmedName]; ok {
+			problems = append(problems, fmt.Sprintf("%s.name duplicates steps[%d]", prefix, previous))
+		} else {
+			seenSteps[trimmedName] = index
 		}
 
 		if strings.TrimSpace(step.Run) == "" {

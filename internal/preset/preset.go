@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -95,7 +96,7 @@ func presetName(value string) string {
 }
 
 func materializeFile(assetPath string, pattern string) (string, Cleanup, error) {
-	data, err := assets.ReadFile(filepath.ToSlash(filepath.Join("assets", assetPath)))
+	data, err := assets.ReadFile(path.Join("assets", assetPath))
 	if err != nil {
 		return "", nil, fmt.Errorf("read embedded preset %q: %w", assetPath, err)
 	}
@@ -125,26 +126,23 @@ func materializeDir(assetDir string) (string, Cleanup, error) {
 		return "", nil, fmt.Errorf("create preset temp directory: %w", err)
 	}
 
-	prefix := filepath.ToSlash(filepath.Join("assets", assetDir))
-	if err := fs.WalkDir(assets, prefix, func(path string, entry fs.DirEntry, walkErr error) error {
+	embedPrefix := path.Join("assets", assetDir)
+	if err := fs.WalkDir(assets, embedPrefix, func(entryPath string, entry fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		if path == prefix {
+		if entryPath == embedPrefix {
 			return nil
 		}
 
-		relative, err := filepath.Rel(prefix, path)
-		if err != nil {
-			return err
-		}
+		relative := strings.TrimPrefix(entryPath, embedPrefix+"/")
 		target := filepath.Join(root, filepath.FromSlash(relative))
 
 		if entry.IsDir() {
 			return os.MkdirAll(target, 0o755)
 		}
 
-		data, err := assets.ReadFile(path)
+		data, err := assets.ReadFile(entryPath)
 		if err != nil {
 			return err
 		}

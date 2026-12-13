@@ -239,3 +239,45 @@ func TestReadInstalledVersionMatchesDottedEquivalentPackageName(t *testing.T) {
 		t.Fatalf("installed version = %q, want %q", version, "5.1.0")
 	}
 }
+
+func TestReadInstalledVersionIgnoresMetadataBodyAndNormalizesPEP503(t *testing.T) {
+	t.Parallel()
+
+	workspace := t.TempDir()
+	metadataPath := filepath.Join(
+		workspace,
+		virtualEnvDir,
+		"lib",
+		"python3.12",
+		"site-packages",
+		"foo_bar-1.4.2.dist-info",
+		"METADATA",
+	)
+	if err := os.MkdirAll(filepath.Dir(metadataPath), 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+
+	metadata := strings.Join([]string{
+		"Metadata-Version: 2.1",
+		"Name: Foo__Bar",
+		"Version: 1.4.2",
+		"",
+		"# README",
+		"Name: other-example",
+		"Version: 9.9.9",
+		"",
+	}, "\n")
+	if err := os.WriteFile(metadataPath, []byte(metadata), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	version, err := pipAdapter{}.ReadInstalledVersion(workspace, adapter.DependencySpec{
+		Package: "foo._-bar",
+	}, adapter.PreparedWorkspace{})
+	if err != nil {
+		t.Fatalf("ReadInstalledVersion() error = %v", err)
+	}
+	if version != "1.4.2" {
+		t.Fatalf("installed version = %q, want %q", version, "1.4.2")
+	}
+}

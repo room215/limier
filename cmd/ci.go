@@ -108,12 +108,13 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 		}
 	}
 
-	prNumber := githubPullRequestNumber(options.getEnv)
-	prAuthor := firstNonEmpty(options.prAuthor, githubPullRequestAuthor(options.getEnv))
+	event := readGitHubPullRequestEvent(options.getEnv)
+	prNumber := pullRequestNumberFromEvent(event)
+	prAuthor := firstNonEmpty(options.prAuthor, event.PullRequest.User.Login)
 	upgrade, status, ok, err := resolveDependencyUpgrade(options, prNumber, prAuthor)
 	if err != nil {
 		status.PolicyExitCode = 2
-		finishErr := finishCIStatus(status, paths)
+		finishErr := finishCIStatus(status, paths, options.getEnv, true)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -123,7 +124,18 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 		}
 	}
 	if !ok {
-		return finishSkippedCIStatus(status, paths, options.failOn)
+		return finishSkippedCIStatus(status, paths, options.failOn, options.getEnv)
+	}
+
+	if err := validateFailOn(options.failOn); err != nil {
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths, options.getEnv, true)
+		if finishErr != nil {
+			err = errors.Join(err, finishErr)
+		}
+		return &exitError{
+			code: 2,
+			err:  err,
+		}
 	}
 
 	runOptions := runOptions{
@@ -143,7 +155,7 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 
 	runReport, err := executeRun(ctx, runOptions)
 	if err != nil {
-		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths)
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths, options.getEnv, true)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -154,7 +166,7 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 	}
 
 	if err := writeRenderedCIOutputs(runReport, paths); err != nil {
-		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths)
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths, options.getEnv, true)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -182,7 +194,7 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 			StatusPath:             paths.statusPath,
 			PolicyExitCode:         2,
 		}
-		finishErr := finishCIStatus(status, paths)
+		finishErr := finishCIStatus(status, paths, options.getEnv, false)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -207,7 +219,7 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 		StatusPath:             paths.statusPath,
 		PolicyExitCode:         exitCode,
 	}
-	if err := finishCIStatus(status, paths); err != nil {
+	if err := finishCIStatus(status, paths, options.getEnv, false); err != nil {
 		return err
 	}
 
@@ -243,14 +255,20 @@ func ciErrorStatus(err error, paths ciPaths, prNumber int, upgrade dependencyUpg
 	}
 }
 
-func finishSkippedCIStatus(status ciStatus, paths ciPaths, failOn string) error {
-	exitCode, err := policyExitCode(verdict.Recommendation(status.OperatorRecommendation), 0, failOn)
+func finishSkippedCIStatus(status ciStatus, paths ciPaths, failOn string, getenv func(string) string) error {
+	defaultExit := verdict.ExitCode(verdict.Recommendation(status.OperatorRecommendation))
+	exitCode, err := policyExitCode(verdict.Recommendation(status.OperatorRecommendation), defaultExit, failOn)
 	if err != nil {
+		status.PolicyExitCode = 2
+		status.Message = err.Error()
+		if finishErr := finishCIStatus(status, paths, getenv, true); finishErr != nil {
+			err = errors.Join(err, finishErr)
+		}
 		return &exitError{code: 2, err: err}
 	}
 	status.PolicyExitCode = exitCode
 
-	if err := finishCIStatus(status, paths); err != nil {
+	if err := finishCIStatus(status, paths, getenv, true); err != nil {
 		return err
 	}
 	if exitCode == 0 {
@@ -446,7 +464,7 @@ func writeRenderedCIOutputs(runReport report.Report, paths ciPaths) error {
 	return nil
 }
 
-func finishCIStatus(status ciStatus, paths ciPaths) error {
+func finishCIStatus(status ciStatus, paths ciPaths, getenv func(string) string, overwriteMarkdown bool) error {
 	status.StatusPath = paths.statusPath
 	if status.BuildSummaryPath == "" {
 		status.BuildSummaryPath = paths.buildSummaryPath
@@ -462,20 +480,18 @@ func finishCIStatus(status ciStatus, paths ciPaths) error {
 		if err := os.WriteFile(paths.prPath, []byte(strconv.Itoa(status.PRNumber)+"\n"), 0o644); err != nil {
 			return &exitError{code: 2, err: fmt.Errorf("write PR number: %w", err)}
 		}
+	} else {
+		_ = os.Remove(paths.prPath)
 	}
 
-	if _, err := os.Stat(paths.buildSummaryPath); err != nil {
-		if err := writeCommandOutput(paths.buildSummaryPath, skippedMarkdown(status)); err != nil {
-			return &exitError{code: 2, err: err}
+	fallback := skippedMarkdown(status)
+	for _, target := range []string{paths.buildSummaryPath, paths.summaryPath, paths.commentPath} {
+		if !overwriteMarkdown {
+			if _, err := os.Stat(target); err == nil {
+				continue
+			}
 		}
-	}
-	if _, err := os.Stat(paths.summaryPath); err != nil {
-		if err := writeCommandOutput(paths.summaryPath, skippedMarkdown(status)); err != nil {
-			return &exitError{code: 2, err: err}
-		}
-	}
-	if _, err := os.Stat(paths.commentPath); err != nil {
-		if err := writeCommandOutput(paths.commentPath, skippedMarkdown(status)); err != nil {
+		if err := writeCommandOutput(target, fallback); err != nil {
 			return &exitError{code: 2, err: err}
 		}
 	}
@@ -489,7 +505,7 @@ func finishCIStatus(status ciStatus, paths ciPaths) error {
 		return &exitError{code: 2, err: fmt.Errorf("write CI status: %w", err)}
 	}
 
-	if err := writeGitHubStepOutputs(status); err != nil {
+	if err := writeGitHubStepOutputs(status, getenv); err != nil {
 		return &exitError{code: 2, err: err}
 	}
 
@@ -508,43 +524,49 @@ func skippedMarkdown(status ciStatus) string {
 	return strings.Join(lines, "\n")
 }
 
-func writeGitHubStepOutputs(status ciStatus) error {
-	outputPath := strings.TrimSpace(os.Getenv("GITHUB_OUTPUT"))
+func writeGitHubStepOutputs(status ciStatus, getenv func(string) string) error {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	outputPath := strings.TrimSpace(getenv("GITHUB_OUTPUT"))
 	if outputPath == "" {
 		return nil
 	}
 
-	var lines []string
-	lines = append(lines, "status="+status.Status)
-	lines = append(lines, "operator-recommendation="+status.OperatorRecommendation)
-	lines = append(lines, "report-path="+status.ReportPath)
-	lines = append(lines, "summary-path="+status.SummaryPath)
-	lines = append(lines, "build-summary-path="+status.BuildSummaryPath)
-	lines = append(lines, "comment-path="+status.CommentPath)
-	lines = append(lines, "status-path="+status.StatusPath)
-	lines = append(lines, "policy-exit-code="+strconv.Itoa(status.PolicyExitCode))
+	sanitize := func(value string) string {
+		value = strings.ReplaceAll(value, "\r", " ")
+		value = strings.ReplaceAll(value, "\n", " ")
+		return value
+	}
+
+	lines := []string{
+		"status=" + sanitize(status.Status),
+		"operator-recommendation=" + sanitize(status.OperatorRecommendation),
+		"report-path=" + sanitize(status.ReportPath),
+		"summary-path=" + sanitize(status.SummaryPath),
+		"build-summary-path=" + sanitize(status.BuildSummaryPath),
+		"comment-path=" + sanitize(status.CommentPath),
+		"status-path=" + sanitize(status.StatusPath),
+		"policy-exit-code=" + strconv.Itoa(status.PolicyExitCode),
+	}
 
 	file, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
 		return fmt.Errorf("open GITHUB_OUTPUT %q: %w", outputPath, err)
 	}
-	defer file.Close()
 
-	_, err = file.WriteString(strings.Join(lines, "\n") + "\n")
-	return err
+	if _, err := file.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
 }
 
-func githubPullRequestNumber(getenv func(string) string) int {
-	event := readGitHubPullRequestEvent(getenv)
+func pullRequestNumberFromEvent(event githubPullRequestEvent) int {
 	if event.PullRequest.Number != 0 {
 		return event.PullRequest.Number
 	}
 	return event.Number
-}
-
-func githubPullRequestAuthor(getenv func(string) string) string {
-	event := readGitHubPullRequestEvent(getenv)
-	return event.PullRequest.User.Login
 }
 
 type githubPullRequestEvent struct {

@@ -117,7 +117,7 @@ The `steps` array is required.
 
 Rules:
 
-- you must define at least one step
+- you must define at least one step with unique step names
 - you must include at least one `install` step
 - `install` steps must not include `command`
 - non-install steps must include `command`
@@ -128,8 +128,8 @@ An install step uses the adapter-provided install command for the current ecosys
 
 Examples:
 
-- `npm`: `npm install`
-- `pip`: create a virtualenv and install from `requirements.txt`
+- `npm`: `npm install --loglevel=error --no-audit --no-fund --no-progress`
+- `pip`: create a virtualenv and install quietly from `requirements.txt`
 - `cargo`: adapter-provided Cargo install flow
 
 ### Non-install steps

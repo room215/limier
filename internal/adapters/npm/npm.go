@@ -16,7 +16,7 @@ import (
 
 const (
 	manifestName = "package.json"
-	installCmd   = "npm install"
+	installCmd   = "npm install --loglevel=error --no-audit --no-fund --no-progress"
 )
 
 type npmAdapter struct{}
@@ -44,6 +44,10 @@ func (npmAdapter) PrepareWorkspace(_ context.Context, workspace string, spec ada
 
 	if strings.TrimSpace(spec.Version) == "" {
 		return adapter.PreparedWorkspace{}, fmt.Errorf("version is required")
+	}
+
+	if _, err := resolveInstalledManifestPath(workspace, spec.Package); err != nil {
+		return adapter.PreparedWorkspace{}, err
 	}
 
 	manifestPath := filepath.Join(workspace, manifestName)
@@ -78,7 +82,10 @@ func (npmAdapter) ResolveStep(step scenario.Step, prepared adapter.PreparedWorks
 }
 
 func (npmAdapter) ReadInstalledVersion(workspace string, spec adapter.DependencySpec, _ adapter.PreparedWorkspace) (string, error) {
-	packagePath := filepath.Join(workspace, "node_modules", filepath.FromSlash(spec.Package), manifestName)
+	packagePath, err := resolveInstalledManifestPath(workspace, spec.Package)
+	if err != nil {
+		return "", err
+	}
 	data, err := os.ReadFile(packagePath)
 	if err != nil {
 		return "", fmt.Errorf("read installed dependency manifest %q: %w", packagePath, err)
@@ -114,9 +121,19 @@ func readManifest(path string) (map[string]any, error) {
 	return manifest, nil
 }
 
+func resolveInstalledManifestPath(workspace string, pkg string) (string, error) {
+	nodeModulesRoot := filepath.Join(workspace, "node_modules")
+	packageDir := filepath.Join(nodeModulesRoot, filepath.FromSlash(pkg))
+	rel, err := filepath.Rel(nodeModulesRoot, packageDir)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+		return "", fmt.Errorf("package name %q resolves outside node_modules", pkg)
+	}
+	return filepath.Join(packageDir, manifestName), nil
+}
+
 func dependencySections(manifest map[string]any, dependency string) []string {
 	var sections []string
-	for _, section := range []string{"dependencies", "devDependencies"} {
+	for _, section := range []string{"dependencies", "devDependencies", "optionalDependencies"} {
 		rawDeps, ok := manifest[section]
 		if !ok {
 			continue

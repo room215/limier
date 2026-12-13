@@ -9,7 +9,9 @@ jobs:
       - setup_remote_docker
       - run:
           name: Run repository sample
-          command: sh ./examples/ci/run-sample.sh
+          # Remote Docker engines do not expose host cgroup/eBPF access or container-local /tmp mounts.
+          # Use a Linux machine executor when Docker bind mounts or required kernel telemetry are needed.
+          command: LIMIER_TELEMETRY_MODE=off sh ./examples/ci/run-sample.sh
       - store_artifacts:
           path: out/limier
 

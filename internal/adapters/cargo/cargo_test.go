@@ -153,6 +153,60 @@ func TestDefaultInstallCommandExecutesCargoCheckBeforeMetadata(t *testing.T) {
 	}
 }
 
+func TestResolveInstalledVersionMatchesRenamedDirectDependency(t *testing.T) {
+	t.Parallel()
+
+	doc := cargoMetadataDocument{
+		Packages: []cargoMetadataPackage{
+			{ID: "root", Name: "demo", Version: "0.1.0"},
+			{ID: "serde-direct", Name: "serde", Version: "1.0.219"},
+			{ID: "serde-transitive", Name: "serde", Version: "1.0.100"},
+		},
+		Resolve: cargoMetadataResolve{
+			Root: "root",
+			Nodes: []cargoMetadataNode{
+				{
+					ID: "root",
+					Deps: []cargoMetadataDep{
+						{Name: "my_serde_alias", Pkg: "serde-direct"},
+					},
+				},
+			},
+		},
+	}
+
+	version, err := resolveInstalledVersion(doc, "serde")
+	if err != nil {
+		t.Fatalf("resolveInstalledVersion() error = %v", err)
+	}
+	if version != "1.0.219" {
+		t.Fatalf("version = %q, want %q", version, "1.0.219")
+	}
+
+	ambiguousDoc := cargoMetadataDocument{
+		Packages: []cargoMetadataPackage{
+			{ID: "root", Name: "demo", Version: "0.1.0"},
+			{ID: "serde-a", Name: "serde", Version: "1.0.219"},
+			{ID: "serde-b", Name: "serde", Version: "1.0.100"},
+		},
+		Resolve: cargoMetadataResolve{
+			Root: "root",
+			Nodes: []cargoMetadataNode{
+				{
+					ID: "root",
+					Deps: []cargoMetadataDep{
+						{Name: "serde_new", Pkg: "serde-a"},
+						{Name: "serde_old", Pkg: "serde-b"},
+					},
+				},
+			},
+		},
+	}
+	if _, err := resolveInstalledVersion(ambiguousDoc, "serde"); err == nil || !strings.Contains(err.Error(), "multiple direct dependency versions") {
+		t.Fatalf("resolveInstalledVersion(ambiguous) error = %v, want ambiguity error", err)
+	}
+}
+
 func writeCargoManifest(t *testing.T, contents string) string {
 	t.Helper()
 

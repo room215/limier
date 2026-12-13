@@ -88,6 +88,13 @@ func newRunCommand() *cobra.Command {
 }
 
 func runLimier(ctx context.Context, options runOptions) error {
+	if err := validateFailOn(options.failOn); err != nil {
+		return &exitError{
+			code: 2,
+			err:  err,
+		}
+	}
+
 	runReport, err := executeRun(ctx, options)
 	if err != nil {
 		return &exitError{
@@ -218,6 +225,16 @@ func policyExitCode(recommendation verdict.Recommendation, defaultExitCode int, 
 	return 1, nil
 }
 
+func validateFailOn(failOn string) error {
+	trimmed := strings.TrimSpace(failOn)
+	if trimmed == "" {
+		return nil
+	}
+
+	_, err := recommendationListed("", trimmed)
+	return err
+}
+
 func recommendationListed(recommendation verdict.Recommendation, value string) (bool, error) {
 	valid := map[string]verdict.Recommendation{
 		string(verdict.RecommendationGoodToGo):    verdict.RecommendationGoodToGo,
@@ -226,6 +243,7 @@ func recommendationListed(recommendation verdict.Recommendation, value string) (
 		string(verdict.RecommendationRerun):       verdict.RecommendationRerun,
 	}
 
+	count := 0
 	listed := false
 	for _, part := range strings.Split(value, ",") {
 		name := strings.ToLower(strings.TrimSpace(part))
@@ -235,9 +253,13 @@ func recommendationListed(recommendation verdict.Recommendation, value string) (
 		if _, ok := valid[name]; !ok {
 			return false, fmt.Errorf("unsupported --fail-on recommendation %q", name)
 		}
+		count++
 		if verdict.Recommendation(name) == recommendation {
 			listed = true
 		}
+	}
+	if count == 0 {
+		return false, fmt.Errorf("invalid --fail-on value %q: at least one recommendation is required", value)
 	}
 
 	return listed, nil

@@ -1,6 +1,7 @@
 package pip
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -16,10 +17,13 @@ import (
 const (
 	requirementsName = "requirements.txt"
 	virtualEnvDir    = ".limier-venv"
-	installCommand   = "python -m venv .limier-venv && . .limier-venv/bin/activate && python -m pip install --disable-pip-version-check -r requirements.txt"
+	installCommand   = "python -m venv .limier-venv && . .limier-venv/bin/activate && python -m pip install --quiet --disable-pip-version-check -r requirements.txt"
 )
 
-var requirementLinePattern = regexp.MustCompile(`^(\s*)([A-Za-z0-9._-]+)(\[[^]]+\])?(.*)$`)
+var (
+	requirementLinePattern = regexp.MustCompile(`^(\s*)([A-Za-z0-9._-]+)(\[[^]]+\])?(.*)$`)
+	pep503SeparatorPattern = regexp.MustCompile(`[-_.]+`)
+)
 
 type pipAdapter struct{}
 
@@ -92,6 +96,7 @@ func (pipAdapter) ReadInstalledVersion(workspace string, spec adapter.Dependency
 	}
 
 	normalizedPackage := normalizePackageName(spec.Package)
+	var fallbackMatches []string
 	for _, root := range sitePackagesRoots {
 		distInfoPattern := filepath.Join(root, "*.dist-info", "METADATA")
 		matches, err := filepath.Glob(distInfoPattern)
@@ -100,14 +105,27 @@ func (pipAdapter) ReadInstalledVersion(workspace string, spec adapter.Dependency
 		}
 
 		for _, match := range matches {
-			name, version, err := readMetadata(match)
-			if err != nil {
-				return "", err
+			if distInfoMayMatchPackage(filepath.Base(filepath.Dir(match)), normalizedPackage) {
+				name, version, err := readMetadata(match)
+				if err != nil {
+					return "", err
+				}
+				if normalizePackageName(name) == normalizedPackage {
+					return version, nil
+				}
+				continue
 			}
+			fallbackMatches = append(fallbackMatches, match)
+		}
+	}
 
-			if normalizePackageName(name) == normalizedPackage {
-				return version, nil
-			}
+	for _, match := range fallbackMatches {
+		name, version, err := readMetadata(match)
+		if err != nil {
+			return "", err
+		}
+		if normalizePackageName(name) == normalizedPackage {
+			return version, nil
 		}
 	}
 
@@ -177,21 +195,43 @@ func validateRequirementVersion(version string) error {
 	return nil
 }
 
+func distInfoMayMatchPackage(distInfoDir string, normalizedPackage string) bool {
+	trimmed := strings.TrimSuffix(distInfoDir, ".dist-info")
+	if dash := strings.LastIndex(trimmed, "-"); dash > 0 {
+		trimmed = trimmed[:dash]
+	}
+	return normalizePackageName(trimmed) == normalizedPackage
+}
+
 func readMetadata(path string) (string, string, error) {
-	data, err := os.ReadFile(path)
+	file, err := os.Open(path)
 	if err != nil {
 		return "", "", fmt.Errorf("read package metadata %q: %w", path, err)
 	}
+	defer file.Close()
 
 	var name string
 	var version string
-	for _, line := range strings.Split(string(data), "\n") {
+	scanner := bufio.NewScanner(file)
+	scanner.Buffer(make([]byte, 0, 16*1024), 1024*1024)
+	for scanner.Scan() {
+		line := strings.TrimSuffix(scanner.Text(), "\r")
+		if line == "" {
+			// RFC 822 header/body separator: stop before the long description/README body.
+			break
+		}
 		switch {
-		case strings.HasPrefix(line, "Name: "):
+		case name == "" && strings.HasPrefix(line, "Name: "):
 			name = strings.TrimSpace(strings.TrimPrefix(line, "Name: "))
-		case strings.HasPrefix(line, "Version: "):
+		case version == "" && strings.HasPrefix(line, "Version: "):
 			version = strings.TrimSpace(strings.TrimPrefix(line, "Version: "))
 		}
+		if name != "" && version != "" {
+			break
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return "", "", fmt.Errorf("read package metadata %q: %w", path, err)
 	}
 
 	if name == "" || version == "" {
@@ -203,10 +243,7 @@ func readMetadata(path string) (string, string, error) {
 
 func normalizePackageName(value string) string {
 	value = strings.ToLower(strings.TrimSpace(value))
-	value = strings.ReplaceAll(value, ".", "-")
-	value = strings.ReplaceAll(value, "_", "-")
-
-	return value
+	return pep503SeparatorPattern.ReplaceAllString(value, "-")
 }
 
 func rewriteRequirementLine(line string, dependency string, version string) (string, bool, error) {

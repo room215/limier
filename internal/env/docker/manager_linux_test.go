@@ -18,7 +18,7 @@ func TestManagerRunUsesStepScopedCollectorEvents(t *testing.T) {
 	testPID := os.Getpid()
 	binary := writeFakeDocker(t,
 		`case "$1" in`,
-		`  create|start|rm) exit 0 ;;`,
+		`  run|rm) exit 0 ;;`,
 		`  inspect) printf "%d\n" `+strconv.Itoa(testPID)+`; exit 0 ;;`,
 		`  exec) [ "$4" = "-c" ] || { printf "shell flag = %s, want -c\n" "$4" >&2; exit 99; }; /bin/sh -c "$5"; exit $? ;;`,
 		`  *) exit 1 ;;`,
@@ -73,11 +73,20 @@ func TestManagerRunUsesStepScopedCollectorEvents(t *testing.T) {
 	if result.EventsPath == "" {
 		t.Fatal("EventsPath = empty, want evidence file path")
 	}
+	if !runCollector.closed {
+		t.Fatal("collector.Close() was not called after Run()")
+	}
 }
 
 type fakeRunCollector struct {
 	startedSteps []collector.StepContext
 	eventsByStep map[string][]collector.Event
+	closed       bool
+}
+
+func (c *fakeRunCollector) Close(context.Context) error {
+	c.closed = true
+	return nil
 }
 
 func (c *fakeRunCollector) StartStepCapture(_ context.Context, step collector.StepContext) (collector.StepCapture, error) {

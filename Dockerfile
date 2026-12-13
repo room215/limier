@@ -1,6 +1,7 @@
 # syntax=docker/dockerfile:1.7
 
-ARG GO_VERSION
+# Keep default aligned with go.mod; release.yml overrides this from go.mod.
+ARG GO_VERSION=1.26.2
 ARG DOCKER_CLI_IMAGE=docker:28-cli
 ARG DISTROLESS_IMAGE=gcr.io/distroless/static-debian12:nonroot
 

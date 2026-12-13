@@ -2,10 +2,13 @@ package limier
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
+	"time"
 
 	"github.com/room215/limier/internal/adapter"
 	"github.com/room215/limier/internal/env/docker"
@@ -177,7 +180,7 @@ func TestRunSideSkipsInstalledVersionReadAfterFailedRun(t *testing.T) {
 
 	fixturePath := t.TempDir()
 	fakeDocker := writeFakeDockerBinary(t, `case "$1" in`,
-		`  create|start|rm) exit 0 ;;`,
+		`  run|rm) exit 0 ;;`,
 		`  exec) /bin/sh -lc "$5"; exit $? ;;`,
 		`  *) exit 1 ;;`,
 		`esac`,
@@ -223,6 +226,197 @@ func TestRunSideSkipsInstalledVersionReadAfterFailedRun(t *testing.T) {
 	if side.InstalledVersion != "" {
 		t.Fatalf("side.InstalledVersion = %q, want empty", side.InstalledVersion)
 	}
+}
+
+func TestExecuteSidesReportsFirstFailingCandidateOverCancelledBaseline(t *testing.T) {
+	t.Parallel()
+
+	fixturePath := t.TempDir()
+	evidenceRoot := filepath.Join(t.TempDir(), "evidence")
+	manifest := scenario.Manifest{
+		Repeats: 1,
+		Workdir: "/workspace",
+		Success: scenario.Success{ExitCode: 0},
+		Steps:   []scenario.Step{{Name: "install", Run: "install"}},
+	}
+
+	mgr := cancelObservingManager{
+		baselineStarted: make(chan struct{}),
+	}
+
+	_, _, _, diagnostic := executeSides(context.Background(),
+		sideRequest{
+			Name:         "baseline",
+			Version:      "1.0.0",
+			FixturePath:  fixturePath,
+			PackageName:  "demo",
+			Scenario:     manifest,
+			EvidenceRoot: evidenceRoot,
+			Adapter:      &fakeAdapter{prepared: adapter.PreparedWorkspace{InstallCommand: "ok"}, readInstalledVersion: "1.0.0"},
+			Manager:      mgr,
+		},
+		sideRequest{
+			Name:         "candidate",
+			Version:      "2.0.0",
+			FixturePath:  fixturePath,
+			PackageName:  "demo",
+			Scenario:     manifest,
+			EvidenceRoot: evidenceRoot,
+			Adapter:      &fakeAdapter{prepared: adapter.PreparedWorkspace{InstallCommand: "ok"}, readInstalledVersionErr: errors.New("missing manifest")},
+			Manager:      mgr,
+		},
+	)
+
+	if diagnostic == nil {
+		t.Fatal("diagnostic = nil, want candidate diagnostic")
+	}
+	if diagnostic.Code != "candidate_installed_version_read_failed" {
+		t.Fatalf("diagnostic.Code = %q, want %q", diagnostic.Code, "candidate_installed_version_read_failed")
+	}
+}
+
+func TestExecuteSidesRunsSequentiallyWithWritableMounts(t *testing.T) {
+	t.Parallel()
+
+	fixturePath := t.TempDir()
+	evidenceRoot := filepath.Join(t.TempDir(), "evidence")
+	manifest := scenario.Manifest{
+		Repeats: 1,
+		Workdir: "/workspace",
+		Success: scenario.Success{ExitCode: 0},
+		Steps:   []scenario.Step{{Name: "install", Run: "install"}},
+	}
+
+	mgr := &serialCheckManager{}
+	mounts := []docker.Mount{{Source: t.TempDir(), Target: "/shared", ReadOnly: false}}
+
+	_, _, _, diagnostic := executeSides(context.Background(),
+		sideRequest{
+			Name:         "baseline",
+			Version:      "1.0.0",
+			FixturePath:  fixturePath,
+			PackageName:  "demo",
+			Scenario:     manifest,
+			EvidenceRoot: evidenceRoot,
+			Mounts:       mounts,
+			Adapter:      &fakeAdapter{prepared: adapter.PreparedWorkspace{InstallCommand: "ok"}, readInstalledVersion: "1.0.0"},
+			Manager:      mgr,
+		},
+		sideRequest{
+			Name:         "candidate",
+			Version:      "2.0.0",
+			FixturePath:  fixturePath,
+			PackageName:  "demo",
+			Scenario:     manifest,
+			EvidenceRoot: evidenceRoot,
+			Mounts:       mounts,
+			Adapter:      &fakeAdapter{prepared: adapter.PreparedWorkspace{InstallCommand: "ok"}, readInstalledVersion: "2.0.0"},
+			Manager:      mgr,
+		},
+	)
+	if diagnostic != nil {
+		t.Fatalf("diagnostic = %#v, want nil", diagnostic)
+	}
+	if mgr.maxConcurrent != 1 {
+		t.Fatalf("maxConcurrent = %d, want 1 when writable extra mounts are configured", mgr.maxConcurrent)
+	}
+}
+
+func TestCloneFixtureResolvesRelativeWorkspaceDirAndRejectsInsideFixture(t *testing.T) {
+	root := t.TempDir()
+	fixturePath := filepath.Join(root, "fixture")
+	if err := os.MkdirAll(fixturePath, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(fixturePath, "index.js"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	// Relative sibling workspace override must resolve to an absolute path.
+	origWD, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("Getwd() error = %v", err)
+	}
+	if err := os.Chdir(root); err != nil {
+		t.Fatalf("Chdir() error = %v", err)
+	}
+	defer func() { _ = os.Chdir(origWD) }()
+
+	t.Setenv("LIMIER_WORKSPACE_DIR", "work-relative")
+	workspace, cleanup, err := cloneFixture(fixturePath, "npm")
+	if err != nil {
+		t.Fatalf("cloneFixture(relative) error = %v", err)
+	}
+	defer cleanup()
+	if !filepath.IsAbs(workspace) {
+		t.Fatalf("workspace = %q, want absolute path", workspace)
+	}
+
+	// Override equal to fixture, beneath fixture (non-existent), or symlinked into fixture must fail.
+	linkIntoFixture := filepath.Join(root, "fixture-link")
+	if err := os.Symlink(fixturePath, linkIntoFixture); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+
+	for _, badDir := range []string{
+		fixturePath,
+		filepath.Join(fixturePath, "nested", "work"),
+		linkIntoFixture,
+	} {
+		t.Setenv("LIMIER_WORKSPACE_DIR", badDir)
+		if ws, clean, err := cloneFixture(fixturePath, "npm"); err == nil {
+			clean()
+			t.Fatalf("cloneFixture(%q) succeeded with %q, want error", badDir, ws)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(fixturePath, "nested")); !os.IsNotExist(err) {
+		t.Fatalf("expected nested dir inside fixture not to be created, stat err = %v", err)
+	}
+}
+
+type serialCheckManager struct {
+	mu            sync.Mutex
+	active        int
+	maxConcurrent int
+}
+
+func (m *serialCheckManager) Run(_ context.Context, req docker.RunRequest) (docker.RunResult, error) {
+	if err := os.MkdirAll(req.EvidenceDir, 0o755); err != nil {
+		return docker.RunResult{}, err
+	}
+
+	m.mu.Lock()
+	m.active++
+	if m.active > m.maxConcurrent {
+		m.maxConcurrent = m.active
+	}
+	m.mu.Unlock()
+
+	time.Sleep(25 * time.Millisecond)
+
+	m.mu.Lock()
+	m.active--
+	m.mu.Unlock()
+	return docker.RunResult{RunIndex: req.RunIndex, ExitCode: 0}, nil
+}
+
+type cancelObservingManager struct {
+	baselineStarted chan struct{}
+}
+
+func (m cancelObservingManager) Run(ctx context.Context, req docker.RunRequest) (docker.RunResult, error) {
+	if req.Side == "baseline" {
+		close(m.baselineStarted)
+		select {
+		case <-ctx.Done():
+			return docker.RunResult{}, errors.New("docker exec cancelled: " + ctx.Err().Error())
+		case <-time.After(2 * time.Second):
+			return docker.RunResult{RunIndex: req.RunIndex}, nil
+		}
+	}
+
+	<-m.baselineStarted
+	return docker.RunResult{RunIndex: req.RunIndex, ExitCode: 0}, nil
 }
 
 type fakeAdapter struct {

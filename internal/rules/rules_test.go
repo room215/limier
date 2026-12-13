@@ -1,6 +1,12 @@
 package rules
 
-import "testing"
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+)
 
 func TestValidateRejectsDuplicateRuleIDsInStableOrder(t *testing.T) {
 	t.Parallel()
@@ -11,7 +17,7 @@ func TestValidateRejectsDuplicateRuleIDsInStableOrder(t *testing.T) {
 			{ID: "dup", Finding: "step_failed"},
 		},
 		Review: []Rule{
-			{ID: "dup", Finding: "step_stdout_changed"},
+			{ID: " dup ", Finding: "step_stdout_changed"},
 		},
 		Suppress: []Rule{
 			{ID: "dup", Finding: "step_stderr_changed"},
@@ -31,7 +37,27 @@ func TestValidateRejectsDuplicateRuleIDsInStableOrder(t *testing.T) {
 	}
 }
 
-func TestRepositoryRuleFilesLoad(t *testing.T) {
+func TestLoadRejectsUnknownFieldAndInvalidRegex(t *testing.T) {
+	t.Parallel()
+
+	unknownPath := filepath.Join(t.TempDir(), "unknown.yml")
+	if err := os.WriteFile(unknownPath, []byte("version: 1\nhard_block:\n  - id: r1\n    finding: new_process_exec\n    message_contain: curl\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	if _, err := Load(unknownPath); err == nil || !strings.Contains(err.Error(), "field message_contain not found") {
+		t.Fatalf("Load(unknown) error = %v, want unknown field error", err)
+	}
+
+	badRegexPath := filepath.Join(t.TempDir(), "bad-regex.yml")
+	if err := os.WriteFile(badRegexPath, []byte("version: 1\nhard_block:\n  - id: r1\n    finding: new_process_exec\n    message_regex: '[unterminated'\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	if _, err := Load(badRegexPath); err == nil || !strings.Contains(err.Error(), "message_regex is invalid") {
+		t.Fatalf("Load(badRegex) error = %v, want invalid message_regex error", err)
+	}
+}
+
+func TestRepositoryRuleFilesLoadAndMatchEmbeddedDefault(t *testing.T) {
 	t.Parallel()
 
 	paths := []string{
@@ -52,5 +78,17 @@ func TestRepositoryRuleFilesLoad(t *testing.T) {
 				t.Fatalf("Load(%q).Version = %d, want 1", path, file.Version)
 			}
 		})
+	}
+
+	repoDefault, err := os.ReadFile("../../rules/default.yml")
+	if err != nil {
+		t.Fatalf("ReadFile(repo default) error = %v", err)
+	}
+	embeddedDefault, err := os.ReadFile("../preset/assets/rules/default.yml")
+	if err != nil {
+		t.Fatalf("ReadFile(embedded default) error = %v", err)
+	}
+	if !bytes.Equal(repoDefault, embeddedDefault) {
+		t.Fatal("rules/default.yml and internal/preset/assets/rules/default.yml have diverged")
 	}
 }
