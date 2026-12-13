@@ -17,7 +17,7 @@ import (
 const (
 	requirementsName = "requirements.txt"
 	virtualEnvDir    = ".limier-venv"
-	installCommand   = "python -m venv .limier-venv && . .limier-venv/bin/activate && python -m pip install --quiet --disable-pip-version-check -r requirements.txt"
+	installCommand   = "python -m venv .limier-venv && . .limier-venv/bin/activate && python -m pip install --quiet --disable-pip-version-check --no-input --root-user-action=ignore -r requirements.txt"
 )
 
 var (

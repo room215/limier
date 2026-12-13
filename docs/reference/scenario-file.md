@@ -128,7 +128,7 @@ An install step uses the adapter-provided install command for the current ecosys
 
 Examples:
 
-- `npm`: `npm install --loglevel=error --no-audit --no-fund --no-progress`
+- `npm`: `npm install --silent --no-audit --no-fund --no-progress --update-notifier=false --foreground-scripts`
 - `pip`: create a virtualenv and install quietly from `requirements.txt`
 - `cargo`: adapter-provided Cargo install flow
 

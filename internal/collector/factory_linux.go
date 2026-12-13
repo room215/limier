@@ -25,6 +25,7 @@ import (
 const (
 	bpftraceReadyMarkerPrefix = "LIMIER_READY"
 	bpftraceEventMarkerPrefix = "LIMIER_EVENT"
+	bpftraceEndMarkerPrefix   = "LIMIER_END"
 	bpftraceSyncMarkerPrefix  = "LIMIER_SYNC"
 	bpftraceStartTimeout      = 10 * time.Second
 	bpftraceDrainGrace        = 250 * time.Millisecond
@@ -58,6 +59,7 @@ type bpftraceSession struct {
 	probeMode   execProbeMode
 	readyMarker string
 	eventPrefix string
+	endMarker   string
 	cmd         *exec.Cmd
 	stderr      *limitedSyncBuffer
 	waitDone    chan struct{}
@@ -199,6 +201,7 @@ func startBpftraceSession(ctx context.Context, binary string, cgroupPath string)
 	nonce := randomTokenHex(8)
 	readyMarker := bpftraceReadyMarkerPrefix + "_" + nonce
 	eventMarker := bpftraceEventMarkerPrefix + "_" + nonce
+	endMarker := bpftraceEndMarkerPrefix + "_" + nonce
 	eventPrefix := eventMarker + "\t"
 	probeMode := detectExecProbeMode()
 
@@ -208,7 +211,7 @@ func startBpftraceSession(ctx context.Context, binary string, cgroupPath string)
 	}
 
 	scriptPath := scriptFile.Name()
-	if _, err := scriptFile.WriteString(buildBpftraceScript(cgroupPath, readyMarker, eventMarker, probeMode)); err != nil {
+	if _, err := scriptFile.WriteString(buildBpftraceScript(cgroupPath, readyMarker, eventMarker, endMarker, probeMode)); err != nil {
 		_ = scriptFile.Close()
 		_ = os.Remove(scriptPath)
 		return nil, fmt.Errorf("write bpftrace script %q: %w", scriptPath, err)
@@ -237,6 +240,7 @@ func startBpftraceSession(ctx context.Context, binary string, cgroupPath string)
 		probeMode:   probeMode,
 		readyMarker: readyMarker,
 		eventPrefix: eventPrefix,
+		endMarker:   endMarker,
 		cmd:         cmd,
 		stderr:      newLimitedSyncBuffer(bpftraceStderrLimit),
 		waitDone:    make(chan struct{}),
@@ -410,6 +414,9 @@ func (s *bpftraceSession) finishStep() ([]Event, error) {
 
 	events := make([]Event, len(s.stepEvents))
 	copy(events, s.stepEvents)
+	for i := range events {
+		events[i].Command = strings.TrimRight(events[i].Command, "\r\n")
+	}
 	s.stepEvents = nil
 
 	stdoutErr := s.stdoutErr
@@ -535,6 +542,10 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 	switch {
 	case line == s.readyMarker || strings.HasPrefix(line, s.readyMarker+"\t"):
 		s.recordReady(line)
+	case s.endMarker != "" && line == s.endMarker:
+		s.mu.Lock()
+		s.capturing = false
+		s.mu.Unlock()
 	case strings.HasPrefix(line, s.eventPrefix):
 		// Splitting on the per-session random eventPrefix safely separates multi-CPU interleaved
 		// printf records without allowing untrusted argv content to forge event boundaries.
@@ -768,7 +779,7 @@ func readerHasKernelSymbols(r io.Reader, fieldIndex int, symbols []string) bool 
 	return false
 }
 
-func buildBpftraceScript(cgroupPath string, readyMarker string, eventMarker string, probeMode execProbeMode) string {
+func buildBpftraceScript(cgroupPath string, readyMarker string, eventMarker string, endMarker string, probeMode execProbeMode) string {
 	var execProbes string
 	switch probeMode {
 	case execProbeKprobeAMD64:
@@ -827,9 +838,10 @@ interval:ms:50
 
 END
 {
+  printf("%s\n");
   clear(@limier_ready);
 }
-`, execProbes, readyMarker)
+`, execProbes, readyMarker, endMarker)
 }
 
 func randomTokenHex(byteLen int) string {

@@ -16,7 +16,7 @@ import (
 
 const (
 	manifestName = "package.json"
-	installCmd   = "npm install --loglevel=error --no-audit --no-fund --no-progress"
+	installCmd   = "npm install --silent --no-audit --no-fund --no-progress --update-notifier=false --foreground-scripts"
 )
 
 type npmAdapter struct{}
