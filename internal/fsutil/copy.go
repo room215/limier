@@ -29,7 +29,20 @@ func (e *SymlinkError) Unwrap() error {
 	return ErrSymlinkUnsupported
 }
 
+type CopyOptions struct {
+	SkipTopLevelDirs []string
+}
+
 func CopyTree(src string, dst string) error {
+	return CopyTreeWithOptions(src, dst, CopyOptions{})
+}
+
+func CopyTreeWithOptions(src string, dst string, opts CopyOptions) error {
+	skipTopLevel := make(map[string]struct{}, len(opts.SkipTopLevelDirs))
+	for _, dir := range opts.SkipTopLevelDirs {
+		skipTopLevel[dir] = struct{}{}
+	}
+
 	return filepath.WalkDir(src, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
@@ -40,8 +53,13 @@ func CopyTree(src string, dst string) error {
 			return fmt.Errorf("compute relative path for %q: %w", path, err)
 		}
 
-		if rel != "." && entry.IsDir() && shouldSkip(entry.Name()) {
-			return filepath.SkipDir
+		if rel != "." && entry.IsDir() {
+			if shouldSkip(entry.Name()) {
+				return filepath.SkipDir
+			}
+			if _, ok := skipTopLevel[rel]; ok {
+				return filepath.SkipDir
+			}
 		}
 
 		if rel == "." {
@@ -96,7 +114,7 @@ func copyFile(src string, dst string, mode fs.FileMode) error {
 
 func shouldSkip(name string) bool {
 	switch name {
-	case ".git", "node_modules", ".venv", ".limier-venv", "__pycache__", "target", ".pytest_cache", ".mypy_cache":
+	case ".git", "node_modules", ".venv", ".limier-venv", "__pycache__", ".pytest_cache", ".mypy_cache":
 		return true
 	default:
 		return false

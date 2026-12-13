@@ -64,6 +64,11 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 				Intent:  "exercise",
 				Command: "/bin/busybox echo " + ebpfSmokeMarker + " >/dev/null",
 			},
+			{
+				Name:    "eBPF smoke step 2",
+				Intent:  "exercise",
+				Command: "/bin/busybox echo " + ebpfSmokeMarker + "_STEP2 >/dev/null",
+			},
 		},
 		EvidenceDir: t.TempDir(),
 		Collector:   runCollector,
@@ -72,19 +77,30 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 		t.Fatalf("run Docker scenario with eBPF capture: %v", err)
 	}
 
-	for _, event := range result.Events {
-		if event.Kind == "process.exec" &&
-			event.Step == "eBPF smoke" &&
-			strings.Contains(event.Command, ebpfSmokeMarker) {
-			if result.EventsPath == "" {
-				t.Fatal("EventsPath is empty after capturing an eBPF event")
-			}
-			if _, err := os.Stat(result.EventsPath); err != nil {
-				t.Fatalf("stat persisted events %q: %v", result.EventsPath, err)
-			}
-			return
-		}
+	if result.ExitCode != 0 {
+		t.Fatalf("Docker eBPF smoke exit code = %d, steps = %#v", result.ExitCode, result.Steps)
 	}
 
-	t.Fatalf("captured events = %#v, want process.exec for step %q containing %q", result.Events, "eBPF smoke", ebpfSmokeMarker)
+	foundStep1 := false
+	foundStep2 := false
+	for _, event := range result.Events {
+		if event.Kind != "process.exec" {
+			continue
+		}
+		if event.Step == "eBPF smoke" && strings.Contains(event.Command, ebpfSmokeMarker) && !strings.Contains(event.Command, ebpfSmokeMarker+"_STEP2") {
+			foundStep1 = true
+		}
+		if event.Step == "eBPF smoke step 2" && strings.Contains(event.Command, ebpfSmokeMarker+"_STEP2") {
+			foundStep2 = true
+		}
+	}
+	if !foundStep1 || !foundStep2 {
+		t.Fatalf("captured events = %#v (steps = %#v), want process.exec events for both steps", result.Events, result.Steps)
+	}
+	if result.EventsPath == "" {
+		t.Fatal("EventsPath is empty after capturing eBPF events")
+	}
+	if _, err := os.Stat(result.EventsPath); err != nil {
+		t.Fatalf("stat persisted events %q: %v", result.EventsPath, err)
+	}
 }

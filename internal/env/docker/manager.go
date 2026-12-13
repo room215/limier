@@ -124,12 +124,12 @@ func (m Manager) Run(ctx context.Context, request RunRequest) (result RunResult,
 		return result, fmt.Errorf("create evidence directory %q: %w", request.EvidenceDir, err)
 	}
 
-	if err := m.runContainer(ctx, containerName, request); err != nil {
-		return result, err
-	}
 	defer func() {
 		_ = m.removeContainer(context.Background(), containerName)
 	}()
+	if err := m.runContainer(ctx, containerName, request); err != nil {
+		return result, err
+	}
 
 	if request.Collector != nil {
 		defer func() {
@@ -156,7 +156,8 @@ func (m Manager) Run(ctx context.Context, request RunRequest) (result RunResult,
 
 	runStart := time.Now()
 	for index, step := range request.Steps {
-		stepResult, stepEvents, err := m.executeStep(ctx, containerName, containerCgroupPath, request, index, step)
+		keepAlive := index < len(request.Steps)-1
+		stepResult, stepEvents, err := m.executeStep(ctx, containerName, containerCgroupPath, request, index, step, keepAlive)
 		result.Steps = append(result.Steps, stepResult)
 		result.EvidenceFiles = append(result.EvidenceFiles, stepResult.Evidence.Stdout.Path, stepResult.Evidence.Stderr.Path)
 		result.Events = append(result.Events, stepEvents...)
@@ -218,7 +219,7 @@ func (m Manager) runContainer(ctx context.Context, name string, request RunReque
 		args = append(args, "--network", "none")
 	}
 
-	args = append(args, request.Image, "tail", "-f", "/dev/null")
+	args = append(args, request.Image, "sh", "-c", `trap "exit 0" TERM INT; while true; do sleep 3600; done`)
 
 	_, _, err := m.runLifecycleCommand(ctx, m.lifecycleTimeout(m.runTimeout, defaultRunTimeout), "run", args...)
 	return err
@@ -236,7 +237,7 @@ func (m Manager) removeContainer(ctx context.Context, name string) error {
 	return nil
 }
 
-func (m Manager) executeStep(ctx context.Context, containerName string, containerCgroupPath string, request RunRequest, index int, step Step) (StepResult, []collector.Event, error) {
+func (m Manager) executeStep(ctx context.Context, containerName string, containerCgroupPath string, request RunRequest, index int, step Step, keepAlive bool) (StepResult, []collector.Event, error) {
 	safeName := sanitizeFilename(step.Name)
 	stdoutPath := filepath.Join(request.EvidenceDir, fmt.Sprintf("%02d-%s.stdout", index+1, safeName))
 	stderrPath := filepath.Join(request.EvidenceDir, fmt.Sprintf("%02d-%s.stderr", index+1, safeName))
@@ -257,6 +258,7 @@ func (m Manager) executeStep(ctx context.Context, containerName string, containe
 		stepCapture, err = request.Collector.StartStepCapture(ctx, collector.StepContext{
 			Name:                step.Name,
 			ContainerCgroupPath: containerCgroupPath,
+			KeepAlive:           keepAlive,
 		})
 		if err != nil {
 			_ = stdoutCapture.Close()
@@ -290,6 +292,18 @@ func (m Manager) executeStep(ctx context.Context, containerName string, containe
 	var stepEvents []collector.Event
 	var finishErr error
 	if stepCapture != nil {
+		willContinue := keepAlive && execErr == nil && code == 0 && stdoutCloseErr == nil && stderrCloseErr == nil && ctx.Err() == nil
+		if willContinue {
+			if syncCap, ok := stepCapture.(collector.SyncableStepCapture); ok {
+				token := syncCap.PrepareSync()
+				syncCtx, syncCancel := context.WithTimeout(context.Background(), defaultCollectorStopGrace)
+				if _, _, syncExecErr := runCommand(syncCtx, m.binary, "exec", containerName, "sh", "-c", "exit 0", token); syncExecErr == nil {
+					_ = syncCap.WaitSync(syncCtx)
+				}
+				syncCancel()
+			}
+		}
+
 		finishCtx, cancel := context.WithTimeout(context.Background(), defaultCollectorStopGrace)
 		stepEvents, finishErr = stepCapture.Finish(finishCtx)
 		cancel()
@@ -306,7 +320,7 @@ func (m Manager) executeStep(ctx context.Context, containerName string, containe
 	}
 
 	var exitErr *exec.ExitError
-	if execErr != nil && !errors.As(execErr, &exitErr) {
+	if execErr != nil && (ctx.Err() != nil || !errors.As(execErr, &exitErr)) {
 		return result, stepEvents, fmt.Errorf("docker exec %q: %w", step.Name, execErr)
 	}
 

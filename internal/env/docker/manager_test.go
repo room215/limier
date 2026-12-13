@@ -200,6 +200,7 @@ func TestExecuteStepPreservesNonExitExecErrorWithActiveCollector(t *testing.T) {
 		request,
 		0,
 		Step{Name: "exercise", Intent: "exercise", Command: "printf ok"},
+		false,
 	)
 	if err == nil {
 		t.Fatal("executeStep() error = nil, want docker exec error")
@@ -239,6 +240,7 @@ func TestExecuteStepReturnsCollectorEventsWhenFinishFails(t *testing.T) {
 		request,
 		0,
 		Step{Name: "exercise", Intent: "exercise", Command: "printf ok"},
+		false,
 	)
 	if err == nil {
 		t.Fatal("executeStep() error = nil, want collector finish error")

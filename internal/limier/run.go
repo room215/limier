@@ -144,25 +144,8 @@ func Run(ctx context.Context, options Options) Result {
 	manager := docker.NewManager("docker")
 	mounts := resolveMounts(filepath.Dir(normalized.ScenarioPath), manifest.Mounts)
 
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
-
-	var (
-		baseline           report.Side
-		baselineFiles      []string
-		baselineDiagnostic *report.Diagnostic
-
-		candidate           report.Side
-		candidateFiles      []string
-		candidateDiagnostic *report.Diagnostic
-
-		wg sync.WaitGroup
-	)
-
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		baseline, baselineFiles, baselineDiagnostic = runSide(runCtx, sideRequest{
+	baseline, candidate, evidenceFiles, diagnostic := executeSides(ctx,
+		sideRequest{
 			Name:             "baseline",
 			Version:          normalized.CurrentVersion,
 			FixturePath:      normalized.FixturePath,
@@ -174,15 +157,8 @@ func Run(ctx context.Context, options Options) Result {
 			Adapter:          adapter,
 			CollectorFactory: collectorFactory,
 			Manager:          manager,
-		})
-		if baselineDiagnostic != nil {
-			cancelRun()
-		}
-	}()
-
-	go func() {
-		defer wg.Done()
-		candidate, candidateFiles, candidateDiagnostic = runSide(runCtx, sideRequest{
+		},
+		sideRequest{
 			Name:             "candidate",
 			Version:          normalized.CandidateVersion,
 			FixturePath:      normalized.FixturePath,
@@ -194,24 +170,15 @@ func Run(ctx context.Context, options Options) Result {
 			Adapter:          adapter,
 			CollectorFactory: collectorFactory,
 			Manager:          manager,
-		})
-		if candidateDiagnostic != nil {
-			cancelRun()
-		}
-	}()
-
-	wg.Wait()
+		},
+	)
 
 	runReport.Baseline = baseline
 	runReport.Candidate = candidate
-	runReport.Evidence.Files = append(runReport.Evidence.Files, baselineFiles...)
-	runReport.Evidence.Files = append(runReport.Evidence.Files, candidateFiles...)
+	runReport.Evidence.Files = append(runReport.Evidence.Files, evidenceFiles...)
 	sort.Strings(runReport.Evidence.Files)
-	if baselineDiagnostic != nil {
-		return resultWithDiagnostic(runReport, baselineDiagnostic)
-	}
-	if candidateDiagnostic != nil {
-		return resultWithDiagnostic(runReport, candidateDiagnostic)
+	if diagnostic != nil {
+		return resultWithDiagnostic(runReport, diagnostic)
 	}
 	if telemetryMode == scenario.TelemetryModeRequired {
 		runReport.Telemetry.Status = report.TelemetryStatusActive
@@ -368,6 +335,66 @@ type runManager interface {
 	Run(context.Context, docker.RunRequest) (docker.RunResult, error)
 }
 
+func executeSides(ctx context.Context, baselineReq sideRequest, candidateReq sideRequest) (report.Side, report.Side, []string, *report.Diagnostic) {
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	var (
+		baseline           report.Side
+		baselineFiles      []string
+		baselineDiagnostic *report.Diagnostic
+
+		candidate           report.Side
+		candidateFiles      []string
+		candidateDiagnostic *report.Diagnostic
+
+		firstFailMu   sync.Mutex
+		firstFailSide string
+
+		wg sync.WaitGroup
+	)
+
+	recordFailure := func(side string) {
+		firstFailMu.Lock()
+		if firstFailSide == "" {
+			firstFailSide = side
+		}
+		firstFailMu.Unlock()
+		cancelRun()
+	}
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		baseline, baselineFiles, baselineDiagnostic = runSide(runCtx, baselineReq)
+		if baselineDiagnostic != nil {
+			recordFailure("baseline")
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		candidate, candidateFiles, candidateDiagnostic = runSide(runCtx, candidateReq)
+		if candidateDiagnostic != nil {
+			recordFailure("candidate")
+		}
+	}()
+
+	wg.Wait()
+
+	evidenceFiles := make([]string, 0, len(baselineFiles)+len(candidateFiles))
+	evidenceFiles = append(evidenceFiles, baselineFiles...)
+	evidenceFiles = append(evidenceFiles, candidateFiles...)
+
+	if firstFailSide == "candidate" && candidateDiagnostic != nil {
+		return baseline, candidate, evidenceFiles, candidateDiagnostic
+	}
+	if baselineDiagnostic != nil {
+		return baseline, candidate, evidenceFiles, baselineDiagnostic
+	}
+	return baseline, candidate, evidenceFiles, candidateDiagnostic
+}
+
 func runSide(ctx context.Context, request sideRequest) (report.Side, []string, *report.Diagnostic) {
 	sideReport := report.Side{
 		RequestedVersion: request.Version,
@@ -390,7 +417,7 @@ func runSide(ctx context.Context, request sideRequest) (report.Side, []string, *
 	}
 
 	for runIndex := 1; runIndex <= request.Scenario.Repeats; runIndex++ {
-		workspace, cleanup, err := cloneFixture(request.FixturePath)
+		workspace, cleanup, err := cloneFixture(request.FixturePath, request.Adapter.Ecosystem())
 		if err != nil {
 			var symlinkErr *fsutil.SymlinkError
 			if errors.As(err, &symlinkErr) {
@@ -603,7 +630,7 @@ func classifyRuntimeDiagnostic(side string, runEvidenceDir string, err error) *r
 	)
 }
 
-func cloneFixture(fixturePath string) (string, func(), error) {
+func cloneFixture(fixturePath string, ecosystem string) (string, func(), error) {
 	baseDir := strings.TrimSpace(os.Getenv("LIMIER_WORKSPACE_DIR"))
 	if baseDir != "" {
 		if err := os.MkdirAll(baseDir, 0o755); err != nil {
@@ -616,7 +643,12 @@ func cloneFixture(fixturePath string) (string, func(), error) {
 		return "", nil, fmt.Errorf("create temp workspace: %w", err)
 	}
 
-	if err := fsutil.CopyTree(fixturePath, workspace); err != nil {
+	var copyOpts fsutil.CopyOptions
+	if ecosystem == "cargo" {
+		copyOpts.SkipTopLevelDirs = []string{"target"}
+	}
+
+	if err := fsutil.CopyTreeWithOptions(fixturePath, workspace, copyOpts); err != nil {
 		_ = os.RemoveAll(workspace)
 		return "", nil, fmt.Errorf("copy fixture into temp workspace: %w", err)
 	}

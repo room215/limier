@@ -24,6 +24,7 @@ type RunContext struct {
 type StepContext struct {
 	Name                string
 	ContainerCgroupPath string
+	KeepAlive           bool
 }
 
 type Factory interface {
@@ -37,6 +38,14 @@ type RunCollector interface {
 
 type StepCapture interface {
 	Finish(context.Context) ([]Event, error)
+}
+
+// SyncableStepCapture is optionally implemented by persistent step captures that
+// support an explicit in-cgroup synchronization marker between consecutive steps.
+type SyncableStepCapture interface {
+	StepCapture
+	PrepareSync() string
+	WaitSync(context.Context) error
 }
 
 type CaptureError struct {

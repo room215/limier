@@ -44,6 +44,12 @@ func TestCopyTreeSkipsCargoTargetAndCopiesReadOnlyFixtureDirs(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(src, "target", "debug", "big.bin"), []byte("skip-me"), 0o644); err != nil {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
+	if err := os.MkdirAll(filepath.Join(src, "src", "target"), 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(src, "src", "target", "keep.txt"), []byte("keep"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
 	readonlyDir := filepath.Join(src, "readonly")
 	if err := os.MkdirAll(readonlyDir, 0o755); err != nil {
 		t.Fatalf("MkdirAll() error = %v", err)
@@ -57,12 +63,15 @@ func TestCopyTreeSkipsCargoTargetAndCopiesReadOnlyFixtureDirs(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(readonlyDir, 0o755) })
 
 	dst := filepath.Join(t.TempDir(), "workspace")
-	if err := CopyTree(src, dst); err != nil {
-		t.Fatalf("CopyTree() error = %v", err)
+	if err := CopyTreeWithOptions(src, dst, CopyOptions{SkipTopLevelDirs: []string{"target"}}); err != nil {
+		t.Fatalf("CopyTreeWithOptions() error = %v", err)
 	}
 
 	if _, err := os.Stat(filepath.Join(dst, "target")); !os.IsNotExist(err) {
-		t.Fatalf("target directory was copied into workspace, want skipped (err=%v)", err)
+		t.Fatalf("top-level target directory was copied into workspace, want skipped (err=%v)", err)
+	}
+	if _, err := os.Stat(filepath.Join(dst, "src", "target", "keep.txt")); err != nil {
+		t.Fatalf("nested src/target/keep.txt should be preserved: %v", err)
 	}
 	data, err := os.ReadFile(filepath.Join(dst, "readonly", "file.txt"))
 	if err != nil {
@@ -70,5 +79,14 @@ func TestCopyTreeSkipsCargoTargetAndCopiesReadOnlyFixtureDirs(t *testing.T) {
 	}
 	if string(data) != "hello" {
 		t.Fatalf("copied file = %q, want %q", string(data), "hello")
+	}
+
+	// Default CopyTree preserves top-level target for non-cargo ecosystems.
+	nonCargoDst := filepath.Join(t.TempDir(), "non-cargo")
+	if err := CopyTree(src, nonCargoDst); err != nil {
+		t.Fatalf("CopyTree() error = %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(nonCargoDst, "target", "debug", "big.bin")); err != nil {
+		t.Fatalf("default CopyTree should preserve target directory for non-cargo ecosystems: %v", err)
 	}
 }

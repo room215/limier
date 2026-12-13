@@ -2,10 +2,12 @@ package limier
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/room215/limier/internal/adapter"
 	"github.com/room215/limier/internal/env/docker"
@@ -223,6 +225,72 @@ func TestRunSideSkipsInstalledVersionReadAfterFailedRun(t *testing.T) {
 	if side.InstalledVersion != "" {
 		t.Fatalf("side.InstalledVersion = %q, want empty", side.InstalledVersion)
 	}
+}
+
+func TestExecuteSidesReportsFirstFailingCandidateOverCancelledBaseline(t *testing.T) {
+	t.Parallel()
+
+	fixturePath := t.TempDir()
+	evidenceRoot := filepath.Join(t.TempDir(), "evidence")
+	manifest := scenario.Manifest{
+		Repeats: 1,
+		Workdir: "/workspace",
+		Success: scenario.Success{ExitCode: 0},
+		Steps:   []scenario.Step{{Name: "install", Run: "install"}},
+	}
+
+	mgr := cancelObservingManager{
+		baselineStarted: make(chan struct{}),
+	}
+
+	_, _, _, diagnostic := executeSides(context.Background(),
+		sideRequest{
+			Name:         "baseline",
+			Version:      "1.0.0",
+			FixturePath:  fixturePath,
+			PackageName:  "demo",
+			Scenario:     manifest,
+			EvidenceRoot: evidenceRoot,
+			Adapter:      &fakeAdapter{prepared: adapter.PreparedWorkspace{InstallCommand: "ok"}, readInstalledVersion: "1.0.0"},
+			Manager:      mgr,
+		},
+		sideRequest{
+			Name:         "candidate",
+			Version:      "2.0.0",
+			FixturePath:  fixturePath,
+			PackageName:  "demo",
+			Scenario:     manifest,
+			EvidenceRoot: evidenceRoot,
+			Adapter:      &fakeAdapter{prepared: adapter.PreparedWorkspace{InstallCommand: "ok"}, readInstalledVersionErr: errors.New("missing manifest")},
+			Manager:      mgr,
+		},
+	)
+
+	if diagnostic == nil {
+		t.Fatal("diagnostic = nil, want candidate diagnostic")
+	}
+	if diagnostic.Code != "candidate_installed_version_read_failed" {
+		t.Fatalf("diagnostic.Code = %q, want %q", diagnostic.Code, "candidate_installed_version_read_failed")
+	}
+}
+
+type cancelObservingManager struct {
+	baselineStarted chan struct{}
+}
+
+func (m cancelObservingManager) Run(ctx context.Context, req docker.RunRequest) (docker.RunResult, error) {
+	if req.Side == "baseline" {
+		close(m.baselineStarted)
+		select {
+		case <-ctx.Done():
+			return docker.RunResult{}, errors.New("docker exec cancelled: " + ctx.Err().Error())
+		case <-time.After(2 * time.Second):
+			return docker.RunResult{RunIndex: req.RunIndex}, nil
+		}
+	}
+
+	<-m.baselineStarted
+	return docker.RunResult{RunIndex: req.RunIndex, ExitCode: 0}, nil
 }
 
 type fakeAdapter struct {
