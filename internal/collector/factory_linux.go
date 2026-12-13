@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,10 +28,20 @@ const (
 	bpftraceSyncMarkerPrefix  = "LIMIER_SYNC"
 	bpftraceStartTimeout      = 10 * time.Second
 	bpftraceDrainGrace        = 250 * time.Millisecond
+	bpftraceSyncedDrainGrace  = 50 * time.Millisecond
 	bpftraceStderrLimit       = 64 * 1024
 	bpftraceCommandLimit      = 64 * 1024
+	bpftraceUnmatchedLimit    = 16
 	// Stack-backed bpftrace releases, including Ubuntu's package, cap strings at 200 bytes.
 	bpftracePortableMaxStringSize = "200"
+)
+
+type execProbeMode string
+
+const (
+	execProbeKprobeAMD64 execProbeMode = "kprobe-amd64"
+	execProbeKprobeARM64 execProbeMode = "kprobe-arm64"
+	execProbeTracepoint  execProbeMode = "tracepoint"
 )
 
 type bpftraceFactory struct{}
@@ -44,6 +55,7 @@ type bpftraceRunCollector struct {
 type bpftraceSession struct {
 	cgroupPath  string
 	scriptPath  string
+	probeMode   execProbeMode
 	readyMarker string
 	eventPrefix string
 	cmd         *exec.Cmd
@@ -52,20 +64,21 @@ type bpftraceSession struct {
 	stdoutDone  chan struct{}
 	readyCh     chan struct{}
 
-	mu         sync.Mutex
-	readyOnce  sync.Once
-	readyWall  time.Time
-	readyNsecs int64
-	hasReadyTS bool
-	capturing  bool
-	activeStep string
-	stepEvents []Event
-	syncToken  string
-	syncCh     chan struct{}
-	stepSynced bool
-	stdoutErr  error
-	waitErr    error
-	closed     bool
+	mu             sync.Mutex
+	readyOnce      sync.Once
+	readyWall      time.Time
+	readyNsecs     int64
+	hasReadyTS     bool
+	capturing      bool
+	activeStep     string
+	stepEvents     []Event
+	unmatchedLines []string
+	syncToken      string
+	syncCh         chan struct{}
+	stepSynced     bool
+	stdoutErr      error
+	waitErr        error
+	closed         bool
 }
 
 type bpftraceStepCapture struct {
@@ -185,7 +198,9 @@ func (c *bpftraceRunCollector) Close(ctx context.Context) error {
 func startBpftraceSession(ctx context.Context, binary string, cgroupPath string) (*bpftraceSession, error) {
 	nonce := randomTokenHex(8)
 	readyMarker := bpftraceReadyMarkerPrefix + "_" + nonce
-	eventPrefix := bpftraceEventMarkerPrefix + "_" + nonce + "\t"
+	eventMarker := bpftraceEventMarkerPrefix + "_" + nonce
+	eventPrefix := eventMarker + "\t"
+	probeMode := detectExecProbeMode()
 
 	scriptFile, err := os.CreateTemp("", "limier-bpftrace-*.bt")
 	if err != nil {
@@ -193,7 +208,7 @@ func startBpftraceSession(ctx context.Context, binary string, cgroupPath string)
 	}
 
 	scriptPath := scriptFile.Name()
-	if _, err := scriptFile.WriteString(buildBpftraceScript(cgroupPath, readyMarker, eventPrefix)); err != nil {
+	if _, err := scriptFile.WriteString(buildBpftraceScript(cgroupPath, readyMarker, eventMarker, probeMode)); err != nil {
 		_ = scriptFile.Close()
 		_ = os.Remove(scriptPath)
 		return nil, fmt.Errorf("write bpftrace script %q: %w", scriptPath, err)
@@ -210,14 +225,16 @@ func startBpftraceSession(ctx context.Context, binary string, cgroupPath string)
 		return nil, fmt.Errorf("create bpftrace stdout pipe: %w", err)
 	}
 
-	// Use -B none so piped printf/join output streams immediately without libc full buffering.
-	cmd := exec.Command(binary, "-q", "-B", "none", scriptPath)
+	// Use -B line so each complete printf+join event line flushes immediately over the pipe
+	// without per-byte unbuffered write overhead.
+	cmd := exec.Command(binary, "-q", "-B", "line", scriptPath)
 	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+bpftracePortableMaxStringSize)
 	cmd.Stdout = stdoutWriter
 
 	session := &bpftraceSession{
 		cgroupPath:  cgroupPath,
 		scriptPath:  scriptPath,
+		probeMode:   probeMode,
 		readyMarker: readyMarker,
 		eventPrefix: eventPrefix,
 		cmd:         cmd,
@@ -272,6 +289,10 @@ func (c *bpftraceStepCapture) PrepareSync() string {
 
 func (c *bpftraceStepCapture) WaitSync(ctx context.Context) error {
 	c.session.mu.Lock()
+	if c.session.stepSynced {
+		c.session.mu.Unlock()
+		return nil
+	}
 	syncCh := c.session.syncCh
 	c.session.mu.Unlock()
 	if syncCh == nil {
@@ -289,9 +310,8 @@ func (c *bpftraceStepCapture) WaitSync(ctx context.Context) error {
 		}
 		return fmt.Errorf("bpftrace exited before step sync completed: %w; stderr: %s", err, stderr)
 	case <-ctx.Done():
-		c.session.mu.Lock()
-		c.session.syncToken = ""
-		c.session.mu.Unlock()
+		// Keep s.syncToken intact until finishStep/beginStep so a late sync exec arriving
+		// during Finish()'s drain is still suppressed rather than recorded as a step event.
 		return fmt.Errorf("timed out waiting for step sync: %w", ctx.Err())
 	}
 }
@@ -303,17 +323,44 @@ func (c *bpftraceStepCapture) Finish(ctx context.Context) ([]Event, error) {
 
 	c.session.mu.Lock()
 	synced := c.session.stepSynced
-	c.session.stepSynced = false
-	c.session.syncToken = ""
 	c.session.mu.Unlock()
 
 	if synced {
-		events, stdoutErr := c.session.finishStep()
-		if stdoutErr != nil {
+		// Brief grace after the sync barrier so concurrently emitted events on older
+		// per-CPU perf buffers finish arriving before closing the step window.
+		drainErr := waitForBpftraceGrace(ctx, bpftraceSyncedDrainGrace, c.session.waitDone)
+
+		select {
+		case <-c.session.waitDone:
+			select {
+			case <-c.session.stdoutDone:
+			case <-ctx.Done():
+			}
+			events, stdoutErr := c.session.finishStep()
+			if c.collector != nil {
+				c.collector.clearSession(c.session)
+			}
+			waitErr := c.session.commandWaitErr()
+			stderr := strings.TrimSpace(c.session.stderr.String())
+			if waitErr == nil {
+				waitErr = errors.New("bpftrace exited unexpectedly during step")
+			} else {
+				waitErr = fmt.Errorf("bpftrace exited unexpectedly during step: %w; stderr: %s", waitErr, stderr)
+			}
 			return events, &CaptureError{
 				Op:   "finish step capture",
 				Step: c.stepName,
-				Err:  stdoutErr,
+				Err:  errors.Join(drainErr, waitErr, stdoutErr),
+			}
+		default:
+		}
+
+		events, stdoutErr := c.session.finishStep()
+		if err := errors.Join(drainErr, stdoutErr); err != nil {
+			return events, &CaptureError{
+				Op:   "finish step capture",
+				Step: c.stepName,
+				Err:  err,
 			}
 		}
 		return events, nil
@@ -321,7 +368,7 @@ func (c *bpftraceStepCapture) Finish(ctx context.Context) ([]Event, error) {
 
 	// Without a completed inter-step sync barrier (final step, failed step, or direct caller),
 	// stop bpftrace and drain stdout completely so every buffered event is guaranteed captured.
-	drainErr := waitForBpftraceDrain(ctx, c.session.waitDone)
+	drainErr := waitForBpftraceGrace(ctx, bpftraceDrainGrace, c.session.waitDone)
 	stopErr := c.session.stop(ctx)
 	if c.collector != nil {
 		c.collector.clearSession(c.session)
@@ -357,6 +404,10 @@ func (s *bpftraceSession) finishStep() ([]Event, error) {
 	defer s.mu.Unlock()
 
 	s.capturing = false
+	s.syncToken = ""
+	s.syncCh = nil
+	s.stepSynced = false
+
 	events := make([]Event, len(s.stepEvents))
 	copy(events, s.stepEvents)
 	s.stepEvents = nil
@@ -367,8 +418,12 @@ func (s *bpftraceSession) finishStep() ([]Event, error) {
 	return events, stdoutErr
 }
 
-func waitForBpftraceDrain(ctx context.Context, waitDone <-chan struct{}) error {
-	timer := time.NewTimer(bpftraceDrainGrace)
+func waitForBpftraceGrace(ctx context.Context, duration time.Duration, waitDone <-chan struct{}) error {
+	if duration <= 0 {
+		return nil
+	}
+
+	timer := time.NewTimer(duration)
 	defer timer.Stop()
 
 	select {
@@ -502,7 +557,6 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 			s.mu.Lock()
 			if s.capturing {
 				if s.syncToken != "" && strings.Contains(event.Command, s.syncToken) {
-					s.syncToken = ""
 					s.stepSynced = true
 					if s.syncCh != nil {
 						close(s.syncCh)
@@ -517,7 +571,7 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 			s.mu.Unlock()
 		}
 	default:
-		// Multi-line argv values from join(args.argv, " ") appear as continuation lines without a prefix.
+		// Multi-line argv values from join(..., " ") appear as continuation lines without a prefix.
 		s.mu.Lock()
 		if s.capturing && len(s.stepEvents) > 0 {
 			last := &s.stepEvents[len(s.stepEvents)-1]
@@ -529,9 +583,25 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 				}
 				last.Command += addition
 			}
+		} else if strings.TrimSpace(line) != "" && len(s.unmatchedLines) < bpftraceUnmatchedLimit {
+			s.unmatchedLines = append(s.unmatchedLines, line)
 		}
 		s.mu.Unlock()
 	}
+}
+
+func (s *bpftraceSession) diagnosticSummary() string {
+	if s == nil {
+		return "session=<nil>"
+	}
+	s.mu.Lock()
+	unmatched := append([]string(nil), s.unmatchedLines...)
+	s.mu.Unlock()
+	stderr := ""
+	if s.stderr != nil {
+		stderr = strings.TrimSpace(s.stderr.String())
+	}
+	return fmt.Sprintf("probe_mode=%s stderr=%q unmatched_stdout=%q", s.probeMode, stderr, unmatched)
 }
 
 func (s *bpftraceSession) recordReady(line string) {
@@ -626,14 +696,127 @@ func isStandardExecDir(dir string) bool {
 	}
 }
 
-func buildBpftraceScript(cgroupPath string, readyMarker string, eventPrefix string) string {
-	return fmt.Sprintf(`tracepoint:syscalls:sys_enter_execve,
+func detectExecProbeMode() execProbeMode {
+	if _, err := os.Stat("/sys/kernel/btf/vmlinux"); err != nil {
+		return execProbeTracepoint
+	}
+
+	switch runtime.GOARCH {
+	case "amd64":
+		if kernelHasSymbols("__x64_sys_execve", "__x64_sys_execveat") {
+			return execProbeKprobeAMD64
+		}
+	case "arm64":
+		if kernelHasSymbols("__arm64_sys_execve", "__arm64_sys_execveat") {
+			return execProbeKprobeARM64
+		}
+	}
+
+	return execProbeTracepoint
+}
+
+func kernelHasSymbols(symbols ...string) bool {
+	if len(symbols) == 0 {
+		return true
+	}
+
+	for _, path := range []string{
+		"/sys/kernel/tracing/available_filter_functions",
+		"/sys/kernel/debug/tracing/available_filter_functions",
+	} {
+		if found, ok := fileHasKernelSymbols(path, 0, symbols); ok && found {
+			return true
+		}
+	}
+
+	found, ok := fileHasKernelSymbols("/proc/kallsyms", 2, symbols)
+	return ok && found
+}
+
+func fileHasKernelSymbols(path string, fieldIndex int, symbols []string) (bool, bool) {
+	file, err := os.Open(path)
+	if err != nil {
+		return false, false
+	}
+	defer file.Close()
+
+	return readerHasKernelSymbols(file, fieldIndex, symbols), true
+}
+
+func readerHasKernelSymbols(r io.Reader, fieldIndex int, symbols []string) bool {
+	remaining := make(map[string]struct{}, len(symbols))
+	for _, symbol := range symbols {
+		remaining[symbol] = struct{}{}
+	}
+
+	scanner := bufio.NewScanner(r)
+	buffer := make([]byte, 0, 64*1024)
+	scanner.Buffer(buffer, 1024*1024)
+	for scanner.Scan() {
+		fields := strings.Fields(scanner.Text())
+		if len(fields) <= fieldIndex {
+			continue
+		}
+		if _, ok := remaining[fields[fieldIndex]]; ok {
+			delete(remaining, fields[fieldIndex])
+			if len(remaining) == 0 {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
+func buildBpftraceScript(cgroupPath string, readyMarker string, eventMarker string, probeMode execProbeMode) string {
+	var execProbes string
+	switch probeMode {
+	case execProbeKprobeAMD64:
+		// Prefer syscall-wrapper kprobes over syscalls:sys_enter_execve* tracepoints:
+		// Ubuntu 7.0 (e.g. 7.0.0-1020-azure) and Linux 7.1.6+ carry a perf_syscall_enter()
+		// regression that restricts faultable syscall-enter tracepoints to CPU 0 only.
+		execProbes = fmt.Sprintf(`kprobe:__x64_sys_execve
+/cgroup == cgroupid(%q)/
+{
+  $regs = (struct pt_regs *)arg0;
+  printf("%s\t%%llu\t%%s\t", nsecs, str(uptr($regs->di)));
+  join(uptr($regs->si), " ");
+}
+
+kprobe:__x64_sys_execveat
+/cgroup == cgroupid(%q)/
+{
+  $regs = (struct pt_regs *)arg0;
+  printf("%s\t%%llu\t%%s\t", nsecs, str(uptr($regs->si)));
+  join(uptr($regs->dx), " ");
+}`, cgroupPath, eventMarker, cgroupPath, eventMarker)
+	case execProbeKprobeARM64:
+		execProbes = fmt.Sprintf(`kprobe:__arm64_sys_execve
+/cgroup == cgroupid(%q)/
+{
+  $regs = (struct pt_regs *)arg0;
+  printf("%s\t%%llu\t%%s\t", nsecs, str(uptr($regs->regs[0])));
+  join(uptr($regs->regs[1]), " ");
+}
+
+kprobe:__arm64_sys_execveat
+/cgroup == cgroupid(%q)/
+{
+  $regs = (struct pt_regs *)arg0;
+  printf("%s\t%%llu\t%%s\t", nsecs, str(uptr($regs->regs[1])));
+  join(uptr($regs->regs[2]), " ");
+}`, cgroupPath, eventMarker, cgroupPath, eventMarker)
+	default:
+		execProbes = fmt.Sprintf(`tracepoint:syscalls:sys_enter_execve,
 tracepoint:syscalls:sys_enter_execveat
 /cgroup == cgroupid(%q)/
 {
-  printf("%s%%llu\t%%s\t", nsecs, str(args.filename));
+  printf("%s\t%%llu\t%%s\t", nsecs, str(args.filename));
   join(args.argv, " ");
-}
+}`, cgroupPath, eventMarker)
+	}
+
+	return fmt.Sprintf(`%s
 
 interval:ms:50
 /@limier_ready == 0/
@@ -646,7 +829,7 @@ END
 {
   clear(@limier_ready);
 }
-`, cgroupPath, eventPrefix, readyMarker)
+`, execProbes, readyMarker)
 }
 
 func randomTokenHex(byteLen int) string {
