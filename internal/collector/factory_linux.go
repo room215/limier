@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -56,14 +57,16 @@ const (
 )
 
 type probeConfig struct {
-	execMode   execProbeMode
-	hasNetIPv4 bool
-	hasNetIPv6 bool
-	fileMode   fileProbeMode
+	execMode         execProbeMode
+	hasNetIPv4       bool
+	hasNetIPv6       bool
+	fileMode         fileProbeMode
+	hasOpenKprobe    bool
+	hasOpenat2Kprobe bool
 }
 
 func (p probeConfig) summary() string {
-	return fmt.Sprintf("exec=%s net4=%t net6=%t file=%s", p.execMode, p.hasNetIPv4, p.hasNetIPv6, p.fileMode)
+	return fmt.Sprintf("exec=%s net4=%t net6=%t file=%s open=%t openat2=%t", p.execMode, p.hasNetIPv4, p.hasNetIPv6, p.fileMode, p.hasOpenKprobe, p.hasOpenat2Kprobe)
 }
 
 type bpftraceFactory struct{}
@@ -894,8 +897,11 @@ func detectProbeConfig() probeConfig {
 		cfg.fileMode = fileProbeFilpOpen
 	case runtime.GOARCH == "amd64" && kernelHasSymbols("__x64_sys_openat"):
 		cfg.fileMode = fileProbeKprobeAMD64
+		cfg.hasOpenKprobe = kernelHasSymbols("__x64_sys_open")
+		cfg.hasOpenat2Kprobe = kernelHasSymbols("__x64_sys_openat2")
 	case runtime.GOARCH == "arm64" && kernelHasSymbols("__arm64_sys_openat"):
 		cfg.fileMode = fileProbeKprobeARM64
+		cfg.hasOpenat2Kprobe = kernelHasSymbols("__arm64_sys_openat2")
 	}
 
 	return cfg
@@ -957,7 +963,7 @@ func readerHasKernelSymbols(r io.Reader, fieldIndex int, symbols []string) bool 
 func buildBpftraceScript(cgroupPath string, workdir string, readyMarker string, eventMarker string, fieldMarker string, endMarker string, probes probeConfig) string {
 	execProbes := buildExecProbes(cgroupPath, eventMarker, probes.execMode)
 	netProbes := buildNetworkProbes(cgroupPath, eventMarker, probes)
-	fileProbes := buildFileAccessProbes(cgroupPath, workdir, eventMarker, fieldMarker, probes.fileMode)
+	fileProbes := buildFileAccessProbes(cgroupPath, workdir, eventMarker, fieldMarker, probes)
 
 	return fmt.Sprintf(`%s
 
@@ -1152,83 +1158,102 @@ kprobe:udpv6_sendmsg
 	return strings.Join(sections, "\n\n")
 }
 
-func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string, fieldMarker string, mode fileProbeMode) string {
+func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string, fieldMarker string, probes probeConfig) string {
 	normWorkdir := NormalizeWorkdir(workdir)
-	workdirGuard := ""
-	if normWorkdir != "/" {
-		prefix := normWorkdir + "/"
-		workdirGuard = fmt.Sprintf("strncmp($p, %q, %d) != 0 &&\n          ", prefix, len(prefix))
+
+	buildBody := func(ptrFn string) string {
+		match := func(prefix string) string {
+			return bpfPrefixMatch("$addr", ptrFn, prefix)
+		}
+
+		workdirSkip := ""
+		workdirTraversal := ""
+		if normWorkdir != "/" {
+			workdirSkip = fmt.Sprintf("if (%s && !(%s)) { $skip = 1; }\n        else ", match(normWorkdir+"/"), match(normWorkdir+"/.."))
+			workdirTraversal = fmt.Sprintf("\n      if ($emit == 0 && %s) {\n        $emit = 1;\n      }", match(normWorkdir+"/.."))
+		}
+
+		// Filter paths using scalar integer prefix loads so the probe never allocates
+		// a second 200-byte string on the 512-byte BPF stack; str(...) is called once
+		// inside printf only for matching events.
+		return fmt.Sprintf(`  if ($addr != 0) {
+    $b0 = *(uint8 *)%s($addr);
+    $emit = 0;
+    if ($b0 == 0x2f) {
+      $w0 = *(uint32 *)%s($addr);
+      if (($flags & %d) != 0) {
+        $skip = 0;
+        %sif (%s) { $skip = 1; }
+        else if (%s) { $skip = 1; }
+        else if (%s) { $skip = 1; }
+        else if ($w0 == 0x%x && (%s || %s || (%s && !(%s)))) { $skip = 1; }
+        else if ($w0 == 0x%x && %s && !(%s)) { $skip = 1; }
+        if ($skip == 0) {
+          $emit = 1;
+        }
+      }
+      if ($emit == 0) {
+        if ($w0 == 0x%x) {
+          if (%s || %s || %s || %s || %s || %s) {
+            $emit = 1;
+          }
+        } else if ($w0 == 0x%x) {
+          if (%s && !(%s) && !(%s) && (!(%s) || %s)) {
+            $emit = 1;
+          }
+        } else if ($w0 == 0x%x) {
+          if (%s) {
+            $emit = 1;
+          }
+        } else if ($w0 == 0x%x) {
+          if (%s) {
+            $emit = 1;
+          }
+        } else if ($w0 == 0x%x) {
+          if (%s || %s) {
+            $emit = 1;
+          }
+        } else if ($w0 == 0x%x) {
+          if (%s || %s) {
+            $emit = 1;
+          }
+        } else if ($w0 == 0x%x) {
+          if (%s) {
+            $emit = 1;
+          }
+        }
+      }%s
+    } else if ($b0 == 0x2e) {
+      if (%s || %s || %s || %s || %s || %s || %s || %s || %s || %s || %s || %s || %s) {
+        $emit = 1;
+      }
+    }
+    if ($emit == 1) {
+      printf("%s\tfile\t%%llu\t%%llu\t%%s\t%s\t%%s\n", nsecs, $flags, comm, str(%s($addr)));
+    }
+  }`,
+			ptrFn, ptrFn, LinuxOpenWriteFlags,
+			workdirSkip,
+			match("/dev/"),
+			match("/tmp/"),
+			match("/var/tmp/"),
+			leUint32("/roo"), match("/root/.npm/"), match("/root/.cache/"), match("/root/.cargo/"), match("/root/.cargo/credentials"),
+			leUint32("/usr"), match("/usr/local/cargo/"), match("/usr/local/cargo/credentials"),
+			leUint32("/etc"), match("/etc/shadow"), match("/etc/gshadow"), match("/etc/passwd"), match("/etc/sudoers"), match("/etc/ssh"), match("/etc/cron"),
+			leUint32("/roo"), match("/root/"), match("/root/.npm/"), match("/root/.cache/"), match("/root/.cargo/"), match("/root/.cargo/credentials"),
+			leUint32("/hom"), match("/home/"),
+			leUint32("/run"), match("/run/secrets"),
+			leUint32("/var"), match("/var/run/secrets"), match("/var/spool/cron"),
+			leUint32("/pro"), match("/proc/self/environ"), match("/proc/1/environ"),
+			leUint32("/usr"), match("/usr/local/cargo/credentials"),
+			workdirTraversal,
+			match(".."), match(".ssh"), match(".aws"), match(".azure"), match(".kube"), match(".gnupg"), match(".docker"),
+			match(".config/gcloud"), match(".cargo/credentials"), match(".npmrc"), match(".pypirc"), match(".netrc"), match(".git-credentials"),
+			eventMarker, fieldMarker, ptrFn,
+		)
 	}
 
-	filterBody := func(pathExpr string) string {
-		return fmt.Sprintf(`  $p = %s;
-  $emit = 0;
-  if (($flags & %d) != 0) {
-    if (strncmp($p, "/", 1) == 0) {
-      if (%sstrncmp($p, "/dev/", 5) != 0 &&
-          strncmp($p, "/tmp/", 5) != 0 &&
-          strncmp($p, "/var/tmp/", 9) != 0 &&
-          strncmp($p, "/root/.npm/", 11) != 0 &&
-          strncmp($p, "/root/.cache/", 13) != 0 &&
-          strncmp($p, "/root/.cargo/", 13) != 0 &&
-          strncmp($p, "/usr/local/cargo/", 17) != 0) {
-        $emit = 1;
-      }
-    } else if (strncmp($p, "..", 2) == 0) {
-      $emit = 1;
-    }
-  }
-  if ($emit == 0) {
-    if (strncmp($p, "/etc/", 5) == 0) {
-      if (strncmp($p, "/etc/shadow", 11) == 0 ||
-          strncmp($p, "/etc/gshadow", 12) == 0 ||
-          strncmp($p, "/etc/passwd", 11) == 0 ||
-          strncmp($p, "/etc/sudoers", 12) == 0 ||
-          strncmp($p, "/etc/ssh", 8) == 0 ||
-          strncmp($p, "/etc/cron", 9) == 0) {
-        $emit = 1;
-      }
-    } else if (strncmp($p, "/root/", 6) == 0) {
-      if (strncmp($p, "/root/.npm/", 11) != 0 &&
-          strncmp($p, "/root/.cache/", 13) != 0 &&
-          (strncmp($p, "/root/.cargo/", 13) != 0 || strncmp($p, "/root/.cargo/credentials", 24) == 0)) {
-        $emit = 1;
-      }
-    } else if (strncmp($p, "/home/", 6) == 0 ||
-               strncmp($p, "/run/secrets", 12) == 0 ||
-               strncmp($p, "/var/run/secrets", 16) == 0 ||
-               strncmp($p, "/var/spool/cron", 15) == 0 ||
-               strncmp($p, "/usr/local/cargo/credentials", 28) == 0 ||
-               strncmp($p, "/proc/self/environ", 18) == 0 ||
-               strncmp($p, "/proc/1/environ", 15) == 0) {
-      $emit = 1;
-    } else if (strncmp($p, ".", 1) == 0) {
-      if (strncmp($p, "..", 2) == 0 ||
-          strncmp($p, ".ssh", 4) == 0 ||
-          strncmp($p, ".aws", 4) == 0 ||
-          strncmp($p, ".azure", 6) == 0 ||
-          strncmp($p, ".kube", 5) == 0 ||
-          strncmp($p, ".gnupg", 6) == 0 ||
-          strncmp($p, ".docker", 7) == 0 ||
-          strncmp($p, ".config/gcloud", 14) == 0 ||
-          strncmp($p, ".cargo/credentials", 18) == 0 ||
-          strncmp($p, ".npmrc", 6) == 0 ||
-          strncmp($p, ".pypirc", 7) == 0 ||
-          strncmp($p, ".netrc", 6) == 0 ||
-          strncmp($p, ".git-credentials", 16) == 0) {
-        $emit = 1;
-      }
-    }
-  }
-  if ($emit == 0 && strcontains($p, "..")) {
-    $emit = 1;
-  }
-  if ($emit == 1) {
-    printf("%s\tfile\t%%llu\t%%llu\t%%s\t%s\t%%s\n", nsecs, $flags, comm, %s);
-  }`, pathExpr, LinuxOpenWriteFlags, workdirGuard, eventMarker, fieldMarker, pathExpr)
-	}
-
-	switch mode {
+	switch probes.fileMode {
 	case fileProbeFilpOpen:
 		// Hook do_filp_open so open, openat, openat2, and creat all flow through one
 		// kernel-memory probe that is architecture-independent and immune to the Linux 7.0
@@ -1239,34 +1264,126 @@ func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string
   if (arg1 != 0 && arg2 != 0) {
     $fn = (struct filename *)arg1;
     $op = (struct open_flags *)arg2;
+    $addr = (uint64)$fn->name;
     $flags = (uint64)(uint32)$op->open_flag;
 %s
   }
-}`, cgroupPath, filterBody("str($fn->name)"))
+}`, cgroupPath, buildBody("kptr"))
 	case fileProbeKprobeAMD64:
-		return fmt.Sprintf(`kprobe:__x64_sys_openat
+		body := buildBody("uptr")
+		sections := []string{
+			fmt.Sprintf(`kprobe:__x64_sys_openat
 /cgroup == cgroupid(%q)/
 {
   $regs = (struct pt_regs *)arg0;
+  $addr = (uint64)$regs->si;
   $flags = (uint64)(uint32)$regs->dx;
 %s
-}`, cgroupPath, filterBody("str(uptr($regs->si))"))
-	case fileProbeKprobeARM64:
-		return fmt.Sprintf(`kprobe:__arm64_sys_openat
+}`, cgroupPath, body),
+		}
+		if probes.hasOpenKprobe {
+			sections = append(sections, fmt.Sprintf(`kprobe:__x64_sys_open
 /cgroup == cgroupid(%q)/
 {
   $regs = (struct pt_regs *)arg0;
+  $addr = (uint64)$regs->di;
+  $flags = (uint64)(uint32)$regs->si;
+%s
+}`, cgroupPath, body))
+		}
+		if probes.hasOpenat2Kprobe {
+			sections = append(sections, fmt.Sprintf(`kprobe:__x64_sys_openat2
+/cgroup == cgroupid(%q)/
+{
+  $regs = (struct pt_regs *)arg0;
+  $addr = (uint64)$regs->si;
+  $how = (uint64)$regs->dx;
+  $flags = (uint64)0;
+  if ($how != 0) {
+    $flags = *(uint64 *)uptr($how);
+  }
+%s
+}`, cgroupPath, body))
+		}
+		return strings.Join(sections, "\n\n")
+	case fileProbeKprobeARM64:
+		body := buildBody("uptr")
+		sections := []string{
+			fmt.Sprintf(`kprobe:__arm64_sys_openat
+/cgroup == cgroupid(%q)/
+{
+  $regs = (struct pt_regs *)arg0;
+  $addr = (uint64)$regs->regs[1];
   $flags = (uint64)(uint32)$regs->regs[2];
 %s
-}`, cgroupPath, filterBody("str(uptr($regs->regs[1]))"))
+}`, cgroupPath, body),
+		}
+		if probes.hasOpenat2Kprobe {
+			sections = append(sections, fmt.Sprintf(`kprobe:__arm64_sys_openat2
+/cgroup == cgroupid(%q)/
+{
+  $regs = (struct pt_regs *)arg0;
+  $addr = (uint64)$regs->regs[1];
+  $how = (uint64)$regs->regs[2];
+  $flags = (uint64)0;
+  if ($how != 0) {
+    $flags = *(uint64 *)uptr($how);
+  }
+%s
+}`, cgroupPath, body))
+		}
+		return strings.Join(sections, "\n\n")
 	default:
 		return fmt.Sprintf(`tracepoint:syscalls:sys_enter_openat
 /cgroup == cgroupid(%q)/
 {
+  $addr = (uint64)args.filename;
   $flags = (uint64)(uint32)args.flags;
 %s
-}`, cgroupPath, filterBody("str(args.filename)"))
+}`, cgroupPath, buildBody("uptr"))
 	}
+}
+
+func leUint32(s string) uint32 {
+	if len(s) != 4 {
+		panic(fmt.Sprintf("leUint32 requires 4 bytes, got %q", s))
+	}
+	return binary.LittleEndian.Uint32([]byte(s))
+}
+
+func bpfPrefixMatch(addrExpr string, ptrFn string, prefix string) string {
+	b := []byte(prefix)
+	var checks []string
+	offset := 0
+	for offset < len(b) {
+		rem := len(b) - offset
+		addrAt := addrExpr
+		if offset > 0 {
+			addrAt = fmt.Sprintf("%s + %d", addrExpr, offset)
+		}
+		switch {
+		case rem >= 8:
+			v := binary.LittleEndian.Uint64(b[offset : offset+8])
+			checks = append(checks, fmt.Sprintf("*(uint64 *)%s(%s) == 0x%x", ptrFn, addrAt, v))
+			offset += 8
+		case rem >= 4:
+			v := binary.LittleEndian.Uint32(b[offset : offset+4])
+			checks = append(checks, fmt.Sprintf("*(uint32 *)%s(%s) == 0x%x", ptrFn, addrAt, v))
+			offset += 4
+		case rem >= 2:
+			v := binary.LittleEndian.Uint16(b[offset : offset+2])
+			checks = append(checks, fmt.Sprintf("*(uint16 *)%s(%s) == 0x%x", ptrFn, addrAt, v))
+			offset += 2
+		default:
+			v := b[offset]
+			checks = append(checks, fmt.Sprintf("*(uint8 *)%s(%s) == 0x%x", ptrFn, addrAt, v))
+			offset++
+		}
+	}
+	if len(checks) == 1 {
+		return checks[0]
+	}
+	return "(" + strings.Join(checks, " && ") + ")"
 }
 
 func randomTokenHex(byteLen int) string {

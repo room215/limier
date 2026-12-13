@@ -26,6 +26,29 @@ func TestBuildBpftraceScriptSignalsReadyAfterAllProbes(t *testing.T) {
 		wantJoin     string
 	}{
 		{
+			name: "kprobe-amd64-openat",
+			probes: probeConfig{
+				execMode:         execProbeKprobeAMD64,
+				hasNetIPv4:       true,
+				hasNetIPv6:       true,
+				fileMode:         fileProbeKprobeAMD64,
+				hasOpenKprobe:    true,
+				hasOpenat2Kprobe: true,
+			},
+			wantProbes: []string{
+				"kprobe:__x64_sys_execveat",
+				"kprobe:tcp_v4_connect",
+				"kprobe:tcp_v6_connect",
+				"kprobe:ip4_datagram_connect",
+				"kprobe:udp_sendmsg",
+				"kprobe:__x64_sys_openat",
+				"kprobe:__x64_sys_open",
+				"kprobe:__x64_sys_openat2",
+			},
+			wantFilename: "str(uptr($regs->di))",
+			wantJoin:     `join(uptr($regs->si), " ")`,
+		},
+		{
 			name: "kprobe-amd64-btf",
 			probes: probeConfig{
 				execMode:   execProbeKprobeAMD64,
@@ -110,8 +133,12 @@ func TestBuildBpftraceScriptSignalsReadyAfterAllProbes(t *testing.T) {
 			if !strings.Contains(script, tc.wantJoin) {
 				t.Fatalf("script does not contain %q:\n%s", tc.wantJoin, script)
 			}
-			if !strings.Contains(script, `strncmp($p, "/app/", 5) != 0`) {
-				t.Fatalf("script does not guard custom workdir /app/:\n%s", script)
+			wantAppPrefix := bpfPrefixMatch("$addr", "uptr", "/app/")
+			if tc.probes.fileMode == fileProbeFilpOpen {
+				wantAppPrefix = bpfPrefixMatch("$addr", "kptr", "/app/")
+			}
+			if !strings.Contains(script, wantAppPrefix) {
+				t.Fatalf("script does not guard custom workdir /app/ with %q:\n%s", wantAppPrefix, script)
 			}
 			if !strings.Contains(script, `printf("LIMIER_EVENT_abc\texec\t%llu\t%s\t"`) {
 				t.Fatalf("script does not emit typed exec event prefix:\n%s", script)
