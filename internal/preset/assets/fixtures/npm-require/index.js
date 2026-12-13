@@ -1,5 +1,4 @@
 const pkgName = process.env.LIMIER_PACKAGE;
-const version = process.env.LIMIER_VERSION_UNDER_TEST || "unknown";
 
 if (!pkgName) {
   console.log("limier fixture: LIMIER_PACKAGE not set, skipping require");
@@ -8,7 +7,7 @@ if (!pkgName) {
 
 try {
   require(pkgName);
-  console.log(`limier fixture: required ${pkgName}@${version}`);
+  console.log(`limier fixture: required ${pkgName}`);
 } catch (err) {
   console.log(`limier fixture: require(${pkgName}) failed: ${err.message}`);
 }

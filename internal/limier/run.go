@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/room215/limier/internal/adapter"
@@ -104,6 +105,7 @@ func Run(ctx context.Context, options Options) Result {
 			fmt.Sprintf("Choose one of the supported ecosystem adapters (%s) and rerun Limier.", strings.Join(adapters.Supported(), ", ")),
 		))
 	}
+	runReport.Input.Ecosystem = adapter.Ecosystem()
 
 	selectedImage := manifest.Image
 	if strings.TrimSpace(selectedImage) == "" {
@@ -142,42 +144,72 @@ func Run(ctx context.Context, options Options) Result {
 	manager := docker.NewManager("docker")
 	mounts := resolveMounts(filepath.Dir(normalized.ScenarioPath), manifest.Mounts)
 
-	baseline, baselineFiles, baselineDiagnostic := runSide(ctx, sideRequest{
-		Name:             "baseline",
-		Version:          normalized.CurrentVersion,
-		FixturePath:      normalized.FixturePath,
-		PackageName:      normalized.PackageName,
-		Scenario:         manifest,
-		Image:            selectedImage,
-		EvidenceRoot:     normalized.EvidencePath,
-		Mounts:           mounts,
-		Adapter:          adapter,
-		CollectorFactory: collectorFactory,
-		Manager:          manager,
-	})
-	runReport.Baseline = baseline
-	runReport.Evidence.Files = append(runReport.Evidence.Files, baselineFiles...)
-	if baselineDiagnostic != nil {
-		sort.Strings(runReport.Evidence.Files)
-		return resultWithDiagnostic(runReport, baselineDiagnostic)
-	}
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
 
-	candidate, candidateFiles, candidateDiagnostic := runSide(ctx, sideRequest{
-		Name:             "candidate",
-		Version:          normalized.CandidateVersion,
-		FixturePath:      normalized.FixturePath,
-		PackageName:      normalized.PackageName,
-		Scenario:         manifest,
-		Image:            selectedImage,
-		EvidenceRoot:     normalized.EvidencePath,
-		Mounts:           mounts,
-		Adapter:          adapter,
-		CollectorFactory: collectorFactory,
-		Manager:          manager,
-	})
+	var (
+		baseline           report.Side
+		baselineFiles      []string
+		baselineDiagnostic *report.Diagnostic
+
+		candidate           report.Side
+		candidateFiles      []string
+		candidateDiagnostic *report.Diagnostic
+
+		wg sync.WaitGroup
+	)
+
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		baseline, baselineFiles, baselineDiagnostic = runSide(runCtx, sideRequest{
+			Name:             "baseline",
+			Version:          normalized.CurrentVersion,
+			FixturePath:      normalized.FixturePath,
+			PackageName:      normalized.PackageName,
+			Scenario:         manifest,
+			Image:            selectedImage,
+			EvidenceRoot:     normalized.EvidencePath,
+			Mounts:           mounts,
+			Adapter:          adapter,
+			CollectorFactory: collectorFactory,
+			Manager:          manager,
+		})
+		if baselineDiagnostic != nil {
+			cancelRun()
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		candidate, candidateFiles, candidateDiagnostic = runSide(runCtx, sideRequest{
+			Name:             "candidate",
+			Version:          normalized.CandidateVersion,
+			FixturePath:      normalized.FixturePath,
+			PackageName:      normalized.PackageName,
+			Scenario:         manifest,
+			Image:            selectedImage,
+			EvidenceRoot:     normalized.EvidencePath,
+			Mounts:           mounts,
+			Adapter:          adapter,
+			CollectorFactory: collectorFactory,
+			Manager:          manager,
+		})
+		if candidateDiagnostic != nil {
+			cancelRun()
+		}
+	}()
+
+	wg.Wait()
+
+	runReport.Baseline = baseline
 	runReport.Candidate = candidate
+	runReport.Evidence.Files = append(runReport.Evidence.Files, baselineFiles...)
 	runReport.Evidence.Files = append(runReport.Evidence.Files, candidateFiles...)
 	sort.Strings(runReport.Evidence.Files)
+	if baselineDiagnostic != nil {
+		return resultWithDiagnostic(runReport, baselineDiagnostic)
+	}
 	if candidateDiagnostic != nil {
 		return resultWithDiagnostic(runReport, candidateDiagnostic)
 	}
@@ -251,20 +283,23 @@ type normalizedOptions struct {
 func normalizeOptions(options Options) (normalizedOptions, error) {
 	var problems []string
 
-	required := map[string]string{
-		"--ecosystem": options.Ecosystem,
-		"--package":   options.PackageName,
-		"--current":   options.CurrentVersion,
-		"--candidate": options.CandidateVersion,
-		"--fixture":   options.FixturePath,
-		"--scenario":  options.ScenarioPath,
-		"--rules":     options.RulesPath,
-		"--evidence":  options.EvidencePath,
+	required := []struct {
+		flag  string
+		value string
+	}{
+		{flag: "--ecosystem", value: options.Ecosystem},
+		{flag: "--package", value: options.PackageName},
+		{flag: "--current", value: options.CurrentVersion},
+		{flag: "--candidate", value: options.CandidateVersion},
+		{flag: "--fixture", value: options.FixturePath},
+		{flag: "--scenario", value: options.ScenarioPath},
+		{flag: "--rules", value: options.RulesPath},
+		{flag: "--evidence", value: options.EvidencePath},
 	}
 
-	for flag, value := range required {
-		if strings.TrimSpace(value) == "" {
-			problems = append(problems, flag+" is required")
+	for _, item := range required {
+		if strings.TrimSpace(item.value) == "" {
+			problems = append(problems, item.flag+" is required")
 		}
 	}
 
@@ -340,6 +375,20 @@ func runSide(ctx context.Context, request sideRequest) (report.Side, []string, *
 
 	var evidenceFiles []string
 	var installedVersion string
+	var cleanupWG sync.WaitGroup
+	defer cleanupWG.Wait()
+
+	cleanupAsync := func(fn func()) {
+		if fn == nil {
+			return
+		}
+		cleanupWG.Add(1)
+		go func() {
+			defer cleanupWG.Done()
+			fn()
+		}()
+	}
+
 	for runIndex := 1; runIndex <= request.Scenario.Repeats; runIndex++ {
 		workspace, cleanup, err := cloneFixture(request.FixturePath)
 		if err != nil {
@@ -435,7 +484,7 @@ func runSide(ctx context.Context, request sideRequest) (report.Side, []string, *
 		evidenceFiles = append(evidenceFiles, runResult.EvidenceFiles...)
 
 		if runResult.ExitCode != request.Scenario.Success.ExitCode {
-			cleanup()
+			cleanupAsync(cleanup)
 			continue
 		}
 
@@ -483,7 +532,7 @@ func runSide(ctx context.Context, request sideRequest) (report.Side, []string, *
 			)
 		}
 
-		cleanup()
+		cleanupAsync(cleanup)
 	}
 
 	sideReport.InstalledVersion = installedVersion
@@ -555,7 +604,14 @@ func classifyRuntimeDiagnostic(side string, runEvidenceDir string, err error) *r
 }
 
 func cloneFixture(fixturePath string) (string, func(), error) {
-	workspace, err := os.MkdirTemp("", "limier-workspace-")
+	baseDir := strings.TrimSpace(os.Getenv("LIMIER_WORKSPACE_DIR"))
+	if baseDir != "" {
+		if err := os.MkdirAll(baseDir, 0o755); err != nil {
+			return "", nil, fmt.Errorf("create workspace base directory %q: %w", baseDir, err)
+		}
+	}
+
+	workspace, err := os.MkdirTemp(baseDir, "limier-workspace-")
 	if err != nil {
 		return "", nil, fmt.Errorf("create temp workspace: %w", err)
 	}

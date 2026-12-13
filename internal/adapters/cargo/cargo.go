@@ -350,14 +350,14 @@ func resolveInstalledVersion(document cargoMetadataDocument, dependency string) 
 
 		rootNode, ok := nodeByID[rootID]
 		if ok {
+			normalizedTarget := normalizeDependencyName(dependency)
 			for _, dep := range rootNode.Deps {
-				if normalizeDependencyName(dep.Name) != normalizeDependencyName(dependency) {
-					continue
-				}
-
 				pkg, ok := packageByID[dep.Pkg]
 				if !ok || strings.TrimSpace(pkg.Version) == "" {
-					break
+					continue
+				}
+				if normalizeDependencyName(pkg.Name) != normalizedTarget && normalizeDependencyName(dep.Name) != normalizedTarget {
+					continue
 				}
 
 				return pkg.Version, nil

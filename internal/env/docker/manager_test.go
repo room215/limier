@@ -64,11 +64,12 @@ func TestOutputCaptureBoundsPreviewAndEvidence(t *testing.T) {
 }
 
 func TestManagerLifecycleCommandsUseTimeouts(t *testing.T) {
+	t.Parallel()
+
 	binary := writeFakeDocker(t, `exec sleep 1`)
 	manager := Manager{
 		binary:        binary,
-		createTimeout: 25 * time.Millisecond,
-		startTimeout:  25 * time.Millisecond,
+		runTimeout:    25 * time.Millisecond,
 		removeTimeout: 25 * time.Millisecond,
 	}
 
@@ -84,15 +85,9 @@ func TestManagerLifecycleCommandsUseTimeouts(t *testing.T) {
 		run  func(context.Context) error
 	}{
 		{
-			name: "create",
+			name: "run",
 			run: func(ctx context.Context) error {
-				return manager.createContainer(ctx, "limier-test", request)
-			},
-		},
-		{
-			name: "start",
-			run: func(ctx context.Context) error {
-				return manager.startContainer(ctx, "limier-test")
+				return manager.runContainer(ctx, "limier-test", request)
 			},
 		},
 		{
@@ -106,6 +101,8 @@ func TestManagerLifecycleCommandsUseTimeouts(t *testing.T) {
 	for _, test := range tests {
 		test := test
 		t.Run(test.name, func(t *testing.T) {
+			t.Parallel()
+
 			start := time.Now()
 			err := test.run(context.Background())
 			if err == nil {
@@ -122,6 +119,8 @@ func TestManagerLifecycleCommandsUseTimeouts(t *testing.T) {
 }
 
 func TestRemoveContainerIgnoresMissingContainer(t *testing.T) {
+	t.Parallel()
+
 	binary := writeFakeDocker(t, `printf "%s" "Error response from daemon: No such container: limier-missing\n" >&2`, `exit 1`)
 	manager := Manager{
 		binary:        binary,
@@ -136,15 +135,14 @@ func TestRemoveContainerIgnoresMissingContainer(t *testing.T) {
 func TestRunLifecycleCommandBoundsCapturedOutput(t *testing.T) {
 	t.Parallel()
 
-	// Use shell builtins so the fixture output is stable across runners.
 	binary := writeFakeDocker(t,
-		`i=0; while [ "$i" -lt 20000 ]; do printf "x"; i=$((i + 1)); done`,
-		`i=0; while [ "$i" -lt 20000 ]; do printf "y" >&2; i=$((i + 1)); done`,
+		`head -c 20000 /dev/zero | tr '\0' 'x'`,
+		`head -c 20000 /dev/zero | tr '\0' 'y' >&2`,
 		`exit 1`,
 	)
 	manager := Manager{binary: binary}
 
-	stdout, stderr, err := manager.runLifecycleCommand(context.Background(), time.Second, "create", "create")
+	stdout, stderr, err := manager.runLifecycleCommand(context.Background(), time.Second, "run", "run")
 	if err == nil {
 		t.Fatal("runLifecycleCommand() error = nil, want lifecycle error")
 	}
@@ -162,7 +160,7 @@ func TestRunLifecycleCommandBoundsCapturedOutput(t *testing.T) {
 	}
 }
 
-func TestCreateContainerRejectsMountsWithColon(t *testing.T) {
+func TestRunContainerRejectsMountsWithColon(t *testing.T) {
 	t.Parallel()
 
 	manager := Manager{binary: filepath.Join(t.TempDir(), "missing-docker")}
@@ -178,12 +176,36 @@ func TestCreateContainerRejectsMountsWithColon(t *testing.T) {
 		},
 	}
 
-	err := manager.createContainer(context.Background(), "limier-test", request)
+	err := manager.runContainer(context.Background(), "limier-test", request)
 	if err == nil {
-		t.Fatal("createContainer() error = nil, want invalid mount error")
+		t.Fatal("runContainer() error = nil, want invalid mount error")
 	}
 	if !strings.Contains(err.Error(), `mount target "/workspace:ro" must not contain ':'`) {
-		t.Fatalf("createContainer() error = %q, want invalid mount target message", err)
+		t.Fatalf("runContainer() error = %q, want invalid mount target message", err)
+	}
+}
+
+func TestExecuteStepPreservesNonExitExecErrorWithActiveCollector(t *testing.T) {
+	t.Parallel()
+
+	request := RunRequest{
+		EvidenceDir: t.TempDir(),
+		Collector:   finishErrorRunCollector{},
+	}
+
+	_, _, err := Manager{binary: filepath.Join(t.TempDir(), "missing-docker")}.executeStep(
+		context.Background(),
+		"limier-test",
+		"/sys/fs/cgroup/fake",
+		request,
+		0,
+		Step{Name: "exercise", Intent: "exercise", Command: "printf ok"},
+	)
+	if err == nil {
+		t.Fatal("executeStep() error = nil, want docker exec error")
+	}
+	if !strings.Contains(err.Error(), `docker exec "exercise"`) {
+		t.Fatalf("executeStep() error = %q, want docker exec error", err)
 	}
 }
 
@@ -283,6 +305,10 @@ func (c finishErrorRunCollector) StartStepCapture(_ context.Context, step collec
 		err:    c.err,
 		events: events,
 	}, nil
+}
+
+func (c finishErrorRunCollector) Close(context.Context) error {
+	return nil
 }
 
 type finishErrorStepCapture struct {

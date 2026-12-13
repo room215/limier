@@ -193,6 +193,14 @@ func NewDiagnostic(category DiagnosticCategory, code string, summary string, sug
 	}
 }
 
+func (h RuleHit) FormatLine() string {
+	line := fmt.Sprintf("- %s matched `%s`", h.Category, h.RuleID)
+	if strings.TrimSpace(h.Reason) != "" {
+		line += ": " + h.Reason
+	}
+	return line
+}
+
 func (r Report) Inconclusive() bool {
 	return r.TechnicalVerdict == verdict.TechnicalInconclusive || r.ExitCode == verdict.ExitCode(verdict.RecommendationRerun)
 }
@@ -253,12 +261,15 @@ func WriteJSON(path string, runReport Report) error {
 	if err != nil {
 		return fmt.Errorf("create report %q: %w", path, err)
 	}
-	defer file.Close()
 
 	encoder := json.NewEncoder(file)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(runReport); err != nil {
+		_ = file.Close()
 		return fmt.Errorf("encode report %q: %w", path, err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close report %q: %w", path, err)
 	}
 
 	return nil
@@ -354,21 +365,13 @@ func BuildSummary(runReport Report) string {
 	} else if runReport.Telemetry.Status == TelemetryStatusDisabled {
 		lines = append(lines, "- Kernel-level telemetry was disabled, so this comparison requires human review.")
 		for _, hit := range runReport.RuleHits {
-			line := fmt.Sprintf("- %s matched `%s`", hit.Category, hit.RuleID)
-			if strings.TrimSpace(hit.Reason) != "" {
-				line += ": " + hit.Reason
-			}
-			lines = append(lines, line)
+			lines = append(lines, hit.FormatLine())
 		}
 	} else if len(runReport.RuleHits) == 0 {
 		lines = append(lines, "- No rules matched. The recommendation comes from the raw diff outcome.")
 	} else {
 		for _, hit := range runReport.RuleHits {
-			line := fmt.Sprintf("- %s matched `%s`", hit.Category, hit.RuleID)
-			if strings.TrimSpace(hit.Reason) != "" {
-				line += ": " + hit.Reason
-			}
-			lines = append(lines, line)
+			lines = append(lines, hit.FormatLine())
 		}
 	}
 

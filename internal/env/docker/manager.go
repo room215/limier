@@ -25,8 +25,7 @@ const (
 	outputPreviewLimitBytes   = 64 * 1024
 	outputEvidenceLimitBytes  = 1024 * 1024
 	lifecycleOutputLimitBytes = 16 * 1024
-	defaultCreateTimeout      = 2 * time.Minute
-	defaultStartTimeout       = 30 * time.Second
+	defaultRunTimeout         = 2 * time.Minute
 	defaultRemoveTimeout      = 15 * time.Second
 	defaultInspectTimeout     = 10 * time.Second
 	defaultCollectorStopGrace = 5 * time.Second
@@ -99,8 +98,7 @@ type RunResult struct {
 
 type Manager struct {
 	binary        string
-	createTimeout time.Duration
-	startTimeout  time.Duration
+	runTimeout    time.Duration
 	removeTimeout time.Duration
 }
 
@@ -111,15 +109,14 @@ func NewManager(binary string) Manager {
 
 	return Manager{
 		binary:        binary,
-		createTimeout: defaultCreateTimeout,
-		startTimeout:  defaultStartTimeout,
+		runTimeout:    defaultRunTimeout,
 		removeTimeout: defaultRemoveTimeout,
 	}
 }
 
-func (m Manager) Run(ctx context.Context, request RunRequest) (RunResult, error) {
+func (m Manager) Run(ctx context.Context, request RunRequest) (result RunResult, runErr error) {
 	containerName := fmt.Sprintf("limier-%s-%d-%d", request.Side, request.RunIndex, time.Now().UnixNano())
-	result := RunResult{
+	result = RunResult{
 		RunIndex: request.RunIndex,
 	}
 
@@ -127,15 +124,22 @@ func (m Manager) Run(ctx context.Context, request RunRequest) (RunResult, error)
 		return result, fmt.Errorf("create evidence directory %q: %w", request.EvidenceDir, err)
 	}
 
-	if err := m.createContainer(ctx, containerName, request); err != nil {
+	if err := m.runContainer(ctx, containerName, request); err != nil {
 		return result, err
 	}
 	defer func() {
 		_ = m.removeContainer(context.Background(), containerName)
 	}()
 
-	if err := m.startContainer(ctx, containerName); err != nil {
-		return result, err
+	if request.Collector != nil {
+		defer func() {
+			closeCtx, cancel := context.WithTimeout(context.Background(), defaultCollectorStopGrace)
+			closeErr := request.Collector.Close(closeCtx)
+			cancel()
+			if runErr == nil && closeErr != nil {
+				runErr = closeErr
+			}
+		}()
 	}
 
 	containerCgroupPath := ""
@@ -177,9 +181,10 @@ func (m Manager) Run(ctx context.Context, request RunRequest) (RunResult, error)
 	return result, nil
 }
 
-func (m Manager) createContainer(ctx context.Context, name string, request RunRequest) error {
+func (m Manager) runContainer(ctx context.Context, name string, request RunRequest) error {
 	args := []string{
-		"create",
+		"run",
+		"-d",
 		"--name", name,
 		"--workdir", request.Workdir,
 		"--volume", fmt.Sprintf("%s:%s", request.Workspace, request.Workdir),
@@ -213,14 +218,9 @@ func (m Manager) createContainer(ctx context.Context, name string, request RunRe
 		args = append(args, "--network", "none")
 	}
 
-	args = append(args, request.Image, "sh", "-c", `trap "exit 0" TERM INT; while true; do sleep 3600; done`)
+	args = append(args, request.Image, "tail", "-f", "/dev/null")
 
-	_, _, err := m.runLifecycleCommand(ctx, m.lifecycleTimeout(m.createTimeout, defaultCreateTimeout), "create", args...)
-	return err
-}
-
-func (m Manager) startContainer(ctx context.Context, name string) error {
-	_, _, err := m.runLifecycleCommand(ctx, m.lifecycleTimeout(m.startTimeout, defaultStartTimeout), "start", "start", name)
+	_, _, err := m.runLifecycleCommand(ctx, m.lifecycleTimeout(m.runTimeout, defaultRunTimeout), "run", args...)
 	return err
 }
 
@@ -256,8 +256,6 @@ func (m Manager) executeStep(ctx context.Context, containerName string, containe
 	if request.Collector != nil {
 		stepCapture, err = request.Collector.StartStepCapture(ctx, collector.StepContext{
 			Name:                step.Name,
-			Intent:              step.Intent,
-			Command:             step.Command,
 			ContainerCgroupPath: containerCgroupPath,
 		})
 		if err != nil {
@@ -268,23 +266,18 @@ func (m Manager) executeStep(ctx context.Context, containerName string, containe
 	}
 
 	start := time.Now()
-	err = runCapturedCommand(ctx, "", m.binary, stdoutCapture, stderrCapture, "exec", containerName, "sh", "-c", step.Command)
+	execErr := runCapturedCommand(ctx, m.binary, stdoutCapture, stderrCapture, "exec", containerName, "sh", "-c", step.Command)
 	duration := time.Since(start).Milliseconds()
-	exitCode := exitCode(err)
+	code := exitCode(execErr)
 
-	if closeErr := stdoutCapture.Close(); closeErr != nil {
-		return StepResult{}, nil, fmt.Errorf("close stdout evidence %q: %w", stdoutPath, closeErr)
-	}
-
-	if closeErr := stderrCapture.Close(); closeErr != nil {
-		return StepResult{}, nil, fmt.Errorf("close stderr evidence %q: %w", stderrPath, closeErr)
-	}
+	stdoutCloseErr := stdoutCapture.Close()
+	stderrCloseErr := stderrCapture.Close()
 
 	result := StepResult{
 		Name:                 step.Name,
 		Intent:               step.Intent,
 		Command:              step.Command,
-		ExitCode:             exitCode,
+		ExitCode:             code,
 		DurationMilliseconds: duration,
 		Stdout:               stdoutCapture.Output(),
 		Stderr:               stderrCapture.Output(),
@@ -295,18 +288,26 @@ func (m Manager) executeStep(ctx context.Context, containerName string, containe
 	}
 
 	var stepEvents []collector.Event
+	var finishErr error
 	if stepCapture != nil {
 		finishCtx, cancel := context.WithTimeout(context.Background(), defaultCollectorStopGrace)
-		stepEvents, err = stepCapture.Finish(finishCtx)
+		stepEvents, finishErr = stepCapture.Finish(finishCtx)
 		cancel()
-		if err != nil {
-			return result, stepEvents, err
-		}
+	}
+
+	if stdoutCloseErr != nil {
+		return result, stepEvents, fmt.Errorf("close stdout evidence %q: %w", stdoutPath, stdoutCloseErr)
+	}
+	if stderrCloseErr != nil {
+		return result, stepEvents, fmt.Errorf("close stderr evidence %q: %w", stderrPath, stderrCloseErr)
+	}
+	if finishErr != nil {
+		return result, stepEvents, finishErr
 	}
 
 	var exitErr *exec.ExitError
-	if err != nil && !errors.As(err, &exitErr) {
-		return result, stepEvents, fmt.Errorf("docker exec %q: %w", step.Name, err)
+	if execErr != nil && !errors.As(execErr, &exitErr) {
+		return result, stepEvents, fmt.Errorf("docker exec %q: %w", step.Name, execErr)
 	}
 
 	return result, stepEvents, nil
@@ -339,7 +340,7 @@ func (m Manager) containerCgroupPath(ctx context.Context, name string) (string, 
 	commandCtx, cancel := context.WithTimeout(ctx, defaultInspectTimeout)
 	defer cancel()
 
-	stdout, stderr, err := runCommand(commandCtx, "", m.binary, "inspect", "-f", "{{.State.Pid}}", name)
+	stdout, stderr, err := runCommand(commandCtx, m.binary, "inspect", "-f", "{{.State.Pid}}", name)
 	if err != nil {
 		return "", fmt.Errorf("inspect container pid: %w (stderr: %s)", err, strings.TrimSpace(stderr))
 	}
@@ -493,23 +494,16 @@ func (c *outputCapture) Close() error {
 	return err
 }
 
-func runCapturedCommand(ctx context.Context, workdir string, binary string, stdout io.Writer, stderr io.Writer, args ...string) error {
+func runCapturedCommand(ctx context.Context, binary string, stdout io.Writer, stderr io.Writer, args ...string) error {
 	cmd := exec.CommandContext(ctx, binary, args...)
-	if strings.TrimSpace(workdir) != "" {
-		cmd.Dir = workdir
-	}
-
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 
 	return cmd.Run()
 }
 
-func runCommand(ctx context.Context, workdir string, binary string, args ...string) (string, string, error) {
+func runCommand(ctx context.Context, binary string, args ...string) (string, string, error) {
 	cmd := exec.CommandContext(ctx, binary, args...)
-	if strings.TrimSpace(workdir) != "" {
-		cmd.Dir = workdir
-	}
 
 	stdout := newLimitedStringCapture(lifecycleOutputLimitBytes)
 	stderr := newLimitedStringCapture(lifecycleOutputLimitBytes)
@@ -533,7 +527,7 @@ func (m Manager) runLifecycleCommand(ctx context.Context, timeout time.Duration,
 	commandCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	stdout, stderr, err := runCommand(commandCtx, "", m.binary, args...)
+	stdout, stderr, err := runCommand(commandCtx, m.binary, args...)
 	if err == nil {
 		return stdout, stderr, nil
 	}
@@ -586,21 +580,23 @@ func writeJSON(path string, value any) error {
 	if err != nil {
 		return fmt.Errorf("create %q: %w", path, err)
 	}
-	defer file.Close()
 
 	encoder := json.NewEncoder(file)
 	encoder.SetIndent("", "  ")
 	if err := encoder.Encode(value); err != nil {
+		_ = file.Close()
 		return fmt.Errorf("encode %q: %w", path, err)
+	}
+	if err := file.Close(); err != nil {
+		return fmt.Errorf("close %q: %w", path, err)
 	}
 
 	return nil
 }
 
 type limitedStringCapture struct {
-	limit     int
-	buffer    bytes.Buffer
-	truncated bool
+	limit  int
+	buffer bytes.Buffer
 }
 
 func newLimitedStringCapture(limit int) limitedStringCapture {
@@ -615,12 +611,8 @@ func (c *limitedStringCapture) Write(data []byte) (int, error) {
 	remaining := c.limit - c.buffer.Len()
 	switch {
 	case remaining <= 0:
-		if len(data) > 0 {
-			c.truncated = true
-		}
 	case len(data) > remaining:
 		_, _ = c.buffer.Write(data[:remaining])
-		c.truncated = true
 	default:
 		_, _ = c.buffer.Write(data)
 	}

@@ -3,14 +3,19 @@ name: ci
 on:
   pull_request:
   push:
+    branches: [main]
   workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 permissions:
   contents: read
 
 jobs:
   test:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
       - name: Check out repository
@@ -31,30 +36,14 @@ jobs:
             exit 1
           fi
 
-      - name: Build
-        run: go build ./...
+      - name: Build CLI
+        run: go build .
 
       - name: Vet
         run: go vet ./...
 
       - name: Test
-        run: go test ./...
-
-  dynamic-smoke:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - name: Check out repository
-        uses: actions/checkout@v6
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
-        with:
-          go-version-file: go.mod
-          cache: true
-
-      - name: Dynamic fake exploit smoke test
-        run: go test -run TestDynamicFakeExploitScenarioBlocksCandidate -v ./internal/limier
+        run: go test -race ./...
 
   ebpf-docker-smoke:
     runs-on: ubuntu-24.04
@@ -72,7 +61,7 @@ jobs:
       - name: Install bpftrace
         run: |
           sudo apt-get update
-          sudo apt-get install --yes bpftrace
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install --yes --no-install-recommends bpftrace
 
       - name: Check host telemetry prerequisites
         run: |
@@ -85,8 +74,16 @@ jobs:
       - name: Pull smoke-test image
         run: docker pull alpine:3.20
 
-      - name: Build Docker and eBPF integration test
-        run: go test -c -o "$RUNNER_TEMP/limier-docker-ebpf.test" ./internal/env/docker
+      - name: Build eBPF integration tests
+        run: |
+          go test -c -o "$RUNNER_TEMP/limier-collector-ebpf.test" ./internal/collector
+          go test -c -o "$RUNNER_TEMP/limier-docker-ebpf.test" ./internal/env/docker
+
+      - name: Run collector eBPF test
+        run: |
+          sudo "$RUNNER_TEMP/limier-collector-ebpf.test" \
+            -test.run '^TestBpftraceCollectorCapturesChildExecsInDedicatedCgroup$' \
+            -test.v
 
       - name: Capture a Docker process with eBPF
         run: |

@@ -9,7 +9,8 @@ jobs:
       - setup_remote_docker
       - run:
           name: Run repository sample
-          command: sh ./examples/ci/run-sample.sh
+          # Remote Docker engines do not expose host cgroup/eBPF access; use output-only mode here.
+          command: LIMIER_TELEMETRY_MODE=off sh ./examples/ci/run-sample.sh
       - store_artifacts:
           path: out/limier
 

@@ -153,6 +153,37 @@ func TestDefaultInstallCommandExecutesCargoCheckBeforeMetadata(t *testing.T) {
 	}
 }
 
+func TestResolveInstalledVersionMatchesRenamedDirectDependency(t *testing.T) {
+	t.Parallel()
+
+	doc := cargoMetadataDocument{
+		Packages: []cargoMetadataPackage{
+			{ID: "root", Name: "demo", Version: "0.1.0"},
+			{ID: "serde-direct", Name: "serde", Version: "1.0.219"},
+			{ID: "serde-transitive", Name: "serde", Version: "1.0.100"},
+		},
+		Resolve: cargoMetadataResolve{
+			Root: "root",
+			Nodes: []cargoMetadataNode{
+				{
+					ID: "root",
+					Deps: []cargoMetadataDep{
+						{Name: "my_serde_alias", Pkg: "serde-direct"},
+					},
+				},
+			},
+		},
+	}
+
+	version, err := resolveInstalledVersion(doc, "serde")
+	if err != nil {
+		t.Fatalf("resolveInstalledVersion() error = %v", err)
+	}
+	if version != "1.0.219" {
+		t.Fatalf("version = %q, want %q", version, "1.0.219")
+	}
+}
+
 func writeCargoManifest(t *testing.T, contents string) string {
 	t.Helper()
 

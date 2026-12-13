@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -23,6 +24,8 @@ const (
 	bpftraceEventPrefix  = "LIMIER_EVENT\t"
 	bpftraceStartTimeout = 10 * time.Second
 	bpftraceDrainGrace   = 250 * time.Millisecond
+	bpftraceStderrLimit  = 64 * 1024
+	bpftraceCommandLimit = 64 * 1024
 	// Stack-backed bpftrace releases, including Ubuntu's package, cap strings at 200 bytes.
 	bpftracePortableMaxStringSize = "200"
 )
@@ -30,32 +33,43 @@ const (
 type bpftraceFactory struct{}
 
 type bpftraceRunCollector struct {
-	binary string
-	run    RunContext
+	binary  string
+	mu      sync.Mutex
+	session *bpftraceSession
 }
 
-type bpftraceStepCapture struct {
-	stepName   string
+type bpftraceSession struct {
+	cgroupPath string
 	scriptPath string
 	cmd        *exec.Cmd
-	stderr     bytes.Buffer
+	stderr     *limitedSyncBuffer
 	waitDone   chan struct{}
 	stdoutDone chan struct{}
 	readyCh    chan struct{}
 
 	mu         sync.Mutex
-	events     []Event
+	readyOnce  sync.Once
+	readyWall  time.Time
+	readyNsecs int64
+	hasReadyTS bool
+	capturing  bool
+	activeStep string
+	stepEvents []Event
 	stdoutErr  error
 	waitErr    error
-	readyOnce  sync.Once
-	stopSignal bool
+	closed     bool
+}
+
+type bpftraceStepCapture struct {
+	session  *bpftraceSession
+	stepName string
 }
 
 func newFactory() Factory {
 	return bpftraceFactory{}
 }
 
-func (bpftraceFactory) Start(run RunContext) (RunCollector, error) {
+func (bpftraceFactory) Start(RunContext) (RunCollector, error) {
 	binary, err := exec.LookPath("bpftrace")
 	if err != nil {
 		return nil, &CaptureError{
@@ -66,7 +80,6 @@ func (bpftraceFactory) Start(run RunContext) (RunCollector, error) {
 
 	return &bpftraceRunCollector{
 		binary: binary,
-		run:    run,
 	}, nil
 }
 
@@ -79,203 +92,305 @@ func (c *bpftraceRunCollector) StartStepCapture(ctx context.Context, step StepCo
 		}
 	}
 
-	scriptFile, err := os.CreateTemp("", "limier-bpftrace-*.bt")
-	if err != nil {
-		return nil, &CaptureError{
-			Op:   "start step capture",
-			Step: step.Name,
-			Err:  fmt.Errorf("create bpftrace script: %w", err),
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.session != nil && c.session.cgroupPath != step.ContainerCgroupPath {
+		stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = c.session.stop(stopCtx)
+		cancel()
+		c.session = nil
+	}
+
+	if c.session == nil {
+		session, err := startBpftraceSession(ctx, c.binary, step.ContainerCgroupPath)
+		if err != nil {
+			return nil, &CaptureError{
+				Op:   "start step capture",
+				Step: step.Name,
+				Err:  err,
+			}
+		}
+		c.session = session
+	} else {
+		select {
+		case <-c.session.waitDone:
+			err := c.session.commandWaitErr()
+			stderr := strings.TrimSpace(c.session.stderr.String())
+			stopCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = c.session.stop(stopCtx)
+			cancel()
+			c.session = nil
+			if err == nil {
+				return nil, &CaptureError{
+					Op:   "start step capture",
+					Step: step.Name,
+					Err:  errors.New("bpftrace exited unexpectedly between steps"),
+				}
+			}
+			return nil, &CaptureError{
+				Op:   "start step capture",
+				Step: step.Name,
+				Err:  fmt.Errorf("bpftrace exited unexpectedly between steps: %w; stderr: %s", err, stderr),
+			}
+		default:
 		}
 	}
 
+	c.session.beginStep(step.Name)
+	return &bpftraceStepCapture{
+		session:  c.session,
+		stepName: step.Name,
+	}, nil
+}
+
+func (c *bpftraceRunCollector) Close(ctx context.Context) error {
+	c.mu.Lock()
+	session := c.session
+	c.session = nil
+	c.mu.Unlock()
+
+	if session == nil {
+		return nil
+	}
+
+	if err := session.stop(ctx); err != nil {
+		return &CaptureError{
+			Op:  "close telemetry collector",
+			Err: err,
+		}
+	}
+
+	return nil
+}
+
+func startBpftraceSession(ctx context.Context, binary string, cgroupPath string) (*bpftraceSession, error) {
+	scriptFile, err := os.CreateTemp("", "limier-bpftrace-*.bt")
+	if err != nil {
+		return nil, fmt.Errorf("create bpftrace script: %w", err)
+	}
+
 	scriptPath := scriptFile.Name()
-	if _, err := scriptFile.WriteString(buildBpftraceScript(step.ContainerCgroupPath)); err != nil {
+	if _, err := scriptFile.WriteString(buildBpftraceScript(cgroupPath)); err != nil {
 		_ = scriptFile.Close()
 		_ = os.Remove(scriptPath)
-		return nil, &CaptureError{
-			Op:   "start step capture",
-			Step: step.Name,
-			Err:  fmt.Errorf("write bpftrace script %q: %w", scriptPath, err),
-		}
+		return nil, fmt.Errorf("write bpftrace script %q: %w", scriptPath, err)
 	}
 
 	if err := scriptFile.Close(); err != nil {
 		_ = os.Remove(scriptPath)
-		return nil, &CaptureError{
-			Op:   "start step capture",
-			Step: step.Name,
-			Err:  fmt.Errorf("close bpftrace script %q: %w", scriptPath, err),
-		}
+		return nil, fmt.Errorf("close bpftrace script %q: %w", scriptPath, err)
 	}
 
-	cmd := exec.Command(c.binary, "-q", scriptPath)
-	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+bpftracePortableMaxStringSize)
-	stdout, err := cmd.StdoutPipe()
+	stdoutReader, stdoutWriter, err := os.Pipe()
 	if err != nil {
 		_ = os.Remove(scriptPath)
-		return nil, &CaptureError{
-			Op:   "start step capture",
-			Step: step.Name,
-			Err:  fmt.Errorf("open bpftrace stdout: %w", err),
-		}
+		return nil, fmt.Errorf("create bpftrace stdout pipe: %w", err)
 	}
 
-	stepCapture := &bpftraceStepCapture{
-		stepName:   step.Name,
+	cmd := exec.Command(binary, "-q", scriptPath)
+	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+bpftracePortableMaxStringSize)
+	cmd.Stdout = stdoutWriter
+
+	session := &bpftraceSession{
+		cgroupPath: cgroupPath,
 		scriptPath: scriptPath,
 		cmd:        cmd,
+		stderr:     newLimitedSyncBuffer(bpftraceStderrLimit),
 		waitDone:   make(chan struct{}),
 		stdoutDone: make(chan struct{}),
 		readyCh:    make(chan struct{}),
 	}
-	cmd.Stderr = &stepCapture.stderr
+	cmd.Stderr = session.stderr
 
-	stepCapture.readStdout(stdout)
 	if err := cmd.Start(); err != nil {
+		_ = stdoutWriter.Close()
+		_ = stdoutReader.Close()
 		_ = os.Remove(scriptPath)
-		return nil, &CaptureError{
-			Op:   "start step capture",
-			Step: step.Name,
-			Err:  fmt.Errorf("start bpftrace: %w", err),
-		}
+		return nil, fmt.Errorf("start bpftrace: %w", err)
 	}
+	// Close the parent's write end so stdoutReader receives EOF cleanly once bpftrace exits.
+	_ = stdoutWriter.Close()
+
+	session.readStdout(stdoutReader)
 
 	go func() {
 		err := cmd.Wait()
-		stepCapture.mu.Lock()
-		stepCapture.waitErr = err
-		stepCapture.mu.Unlock()
-		close(stepCapture.waitDone)
+		session.mu.Lock()
+		session.waitErr = err
+		session.mu.Unlock()
+		close(session.waitDone)
 	}()
 
 	startCtx, cancel := context.WithTimeout(ctx, bpftraceStartTimeout)
 	defer cancel()
 
-	if err := stepCapture.waitUntilReady(startCtx); err != nil {
-		_ = stepCapture.stop(context.Background())
-		_ = os.Remove(scriptPath)
-		return nil, &CaptureError{
-			Op:   "start step capture",
-			Step: step.Name,
-			Err:  err,
-		}
+	if err := session.waitUntilReady(startCtx); err != nil {
+		stopCtx, stopCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = session.stop(stopCtx)
+		stopCancel()
+		return nil, err
 	}
 
-	return stepCapture, nil
+	return session, nil
 }
 
 func (c *bpftraceStepCapture) Finish(ctx context.Context) ([]Event, error) {
-	defer func() {
-		_ = os.Remove(c.scriptPath)
-	}()
-
-	drainErr := waitForBpftraceDrain(ctx)
-	stopErr := c.stop(ctx)
-	if err := errors.Join(drainErr, stopErr); err != nil {
-		return nil, &CaptureError{
-			Op:   "finish step capture",
-			Step: c.stepName,
-			Err:  err,
-		}
+	if c == nil || c.session == nil {
+		return nil, nil
 	}
+
+	drainErr := waitForBpftraceDrain(ctx, c.session.waitDone)
 
 	select {
-	case <-c.stdoutDone:
-	case <-ctx.Done():
-		return nil, &CaptureError{
-			Op:   "finish step capture",
-			Step: c.stepName,
-			Err:  fmt.Errorf("wait for bpftrace output: %w", ctx.Err()),
+	case <-c.session.waitDone:
+		select {
+		case <-c.session.stdoutDone:
+		case <-ctx.Done():
 		}
-	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	events := make([]Event, len(c.events))
-	copy(events, c.events)
-
-	if c.stdoutErr != nil {
+		events, _ := c.session.finishStep()
+		waitErr := c.session.commandWaitErr()
+		stderr := strings.TrimSpace(c.session.stderr.String())
+		if waitErr == nil {
+			return events, &CaptureError{
+				Op:   "finish step capture",
+				Step: c.stepName,
+				Err:  errors.New("bpftrace exited unexpectedly during step"),
+			}
+		}
 		return events, &CaptureError{
 			Op:   "finish step capture",
 			Step: c.stepName,
-			Err:  c.stdoutErr,
+			Err:  fmt.Errorf("bpftrace exited unexpectedly during step: %w; stderr: %s", waitErr, stderr),
+		}
+	default:
+	}
+
+	events, stdoutErr := c.session.finishStep()
+	if err := errors.Join(drainErr, stdoutErr); err != nil {
+		return events, &CaptureError{
+			Op:   "finish step capture",
+			Step: c.stepName,
+			Err:  err,
 		}
 	}
 
 	return events, nil
 }
 
-func waitForBpftraceDrain(ctx context.Context) error {
+func (s *bpftraceSession) beginStep(stepName string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.capturing = true
+	s.activeStep = stepName
+	s.stepEvents = nil
+}
+
+func (s *bpftraceSession) finishStep() ([]Event, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.capturing = false
+	events := make([]Event, len(s.stepEvents))
+	copy(events, s.stepEvents)
+	s.stepEvents = nil
+
+	stdoutErr := s.stdoutErr
+	s.stdoutErr = nil
+
+	return events, stdoutErr
+}
+
+func waitForBpftraceDrain(ctx context.Context, waitDone <-chan struct{}) error {
 	timer := time.NewTimer(bpftraceDrainGrace)
 	defer timer.Stop()
 
 	select {
 	case <-timer.C:
 		return nil
+	case <-waitDone:
+		return nil
 	case <-ctx.Done():
 		return fmt.Errorf("wait for bpftrace output drain: %w", ctx.Err())
 	}
 }
 
-func (c *bpftraceStepCapture) waitUntilReady(ctx context.Context) error {
+func (s *bpftraceSession) waitUntilReady(ctx context.Context) error {
 	select {
-	case <-c.readyCh:
+	case <-s.readyCh:
 		return nil
-	case <-c.waitDone:
-		err := c.commandWaitErr()
+	case <-s.waitDone:
+		err := s.commandWaitErr()
 		if err == nil {
 			return errors.New("bpftrace exited before reporting readiness")
 		}
-		return fmt.Errorf("bpftrace exited before reporting readiness: %w; stderr: %s", err, strings.TrimSpace(c.stderr.String()))
+		return fmt.Errorf("bpftrace exited before reporting readiness: %w; stderr: %s", err, strings.TrimSpace(s.stderr.String()))
 	case <-ctx.Done():
-		return fmt.Errorf("timed out waiting for bpftrace readiness: %w; stderr: %s", ctx.Err(), strings.TrimSpace(c.stderr.String()))
+		return fmt.Errorf("timed out waiting for bpftrace readiness: %w; stderr: %s", ctx.Err(), strings.TrimSpace(s.stderr.String()))
 	}
 }
 
-func (c *bpftraceStepCapture) stop(ctx context.Context) error {
-	if c.cmd.Process == nil {
+func (s *bpftraceSession) stop(ctx context.Context) error {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return nil
+	}
+	s.closed = true
+	s.mu.Unlock()
+
+	defer func() {
+		_ = os.Remove(s.scriptPath)
+	}()
+
+	if s.cmd.Process == nil {
 		return nil
 	}
 
-	c.stopSignal = true
-	if err := c.cmd.Process.Signal(os.Interrupt); err != nil && !errors.Is(err, os.ErrProcessDone) {
+	if err := s.cmd.Process.Signal(os.Interrupt); err != nil && !errors.Is(err, os.ErrProcessDone) {
 		return fmt.Errorf("signal bpftrace: %w", err)
 	}
 
+	var stopErr error
 	select {
-	case <-c.waitDone:
-		err := c.commandWaitErr()
-		if err == nil {
-			return nil
+	case <-s.waitDone:
+		err := s.commandWaitErr()
+		if err != nil && !isInterruptExit(err) {
+			stopErr = fmt.Errorf("wait for bpftrace: %w; stderr: %s", err, strings.TrimSpace(s.stderr.String()))
 		}
-		if c.stopSignal && isInterruptExit(err) {
-			return nil
-		}
-		return fmt.Errorf("wait for bpftrace: %w; stderr: %s", err, strings.TrimSpace(c.stderr.String()))
 	case <-ctx.Done():
-		if c.cmd.Process != nil {
-			_ = c.cmd.Process.Kill()
+		if s.cmd.Process != nil {
+			_ = s.cmd.Process.Kill()
 		}
-		<-c.waitDone
-		err := c.commandWaitErr()
-		if err == nil {
-			return nil
+		<-s.waitDone
+		err := s.commandWaitErr()
+		if err != nil {
+			stopErr = fmt.Errorf("wait for bpftrace after timeout: %w; stderr: %s", ctx.Err(), strings.TrimSpace(s.stderr.String()))
 		}
-		return fmt.Errorf("wait for bpftrace after timeout: %w; stderr: %s", ctx.Err(), strings.TrimSpace(c.stderr.String()))
 	}
+
+	select {
+	case <-s.stdoutDone:
+	case <-ctx.Done():
+		if stopErr == nil {
+			stopErr = fmt.Errorf("wait for bpftrace output: %w", ctx.Err())
+		}
+	}
+
+	return stopErr
 }
 
-func (c *bpftraceStepCapture) commandWaitErr() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
+func (s *bpftraceSession) commandWaitErr() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 
-	return c.waitErr
+	return s.waitErr
 }
 
-func (c *bpftraceStepCapture) readStdout(stdout io.ReadCloser) {
+func (s *bpftraceSession) readStdout(stdout io.ReadCloser) {
 	go func() {
-		defer close(c.stdoutDone)
+		defer close(s.stdoutDone)
 		defer stdout.Close()
 
 		scanner := bufio.NewScanner(stdout)
@@ -283,43 +398,94 @@ func (c *bpftraceStepCapture) readStdout(stdout io.ReadCloser) {
 		scanner.Buffer(buffer, 1024*1024)
 
 		for scanner.Scan() {
-			line := scanner.Text()
-			switch {
-			case line == bpftraceReadyMarker:
-				c.readyOnce.Do(func() {
-					close(c.readyCh)
-				})
-			case strings.HasPrefix(line, bpftraceEventPrefix):
-				event, err := parseBpftraceEvent(strings.TrimPrefix(line, bpftraceEventPrefix))
-				if err != nil {
-					c.mu.Lock()
-					if c.stdoutErr == nil {
-						c.stdoutErr = err
-					}
-					c.mu.Unlock()
-					continue
-				}
-				event.Step = c.stepName
-
-				c.mu.Lock()
-				c.events = append(c.events, event)
-				c.mu.Unlock()
-			}
+			s.handleStdoutLine(scanner.Text())
 		}
 
-		if err := scanner.Err(); err != nil && !errors.Is(err, os.ErrClosed) {
-			c.mu.Lock()
-			if c.stdoutErr == nil {
-				c.stdoutErr = fmt.Errorf("read bpftrace stdout: %w", err)
+		if err := scanner.Err(); err != nil {
+			s.mu.Lock()
+			if s.stdoutErr == nil {
+				s.stdoutErr = fmt.Errorf("read bpftrace stdout: %w", err)
 			}
-			c.mu.Unlock()
+			s.mu.Unlock()
 		}
 	}()
 }
 
-func parseBpftraceEvent(line string) (Event, error) {
-	parts := strings.SplitN(line, "\t", 2)
-	if len(parts) != 2 {
+func (s *bpftraceSession) handleStdoutLine(line string) {
+	switch {
+	case line == bpftraceReadyMarker || strings.HasPrefix(line, bpftraceReadyMarker+"\t"):
+		s.recordReady(line)
+	case strings.HasPrefix(line, bpftraceEventPrefix):
+		segments := strings.Split(strings.TrimPrefix(line, bpftraceEventPrefix), bpftraceEventPrefix)
+		for _, segment := range segments {
+			if segment == "" {
+				continue
+			}
+
+			event, err := s.parseEvent(segment)
+			if err != nil {
+				s.mu.Lock()
+				if s.stdoutErr == nil {
+					s.stdoutErr = err
+				}
+				s.mu.Unlock()
+				continue
+			}
+
+			s.mu.Lock()
+			if s.capturing {
+				event.Step = s.activeStep
+				s.stepEvents = append(s.stepEvents, event)
+			}
+			s.mu.Unlock()
+		}
+	default:
+		// Multi-line argv values from join(args.argv, " ") appear as continuation lines without a prefix.
+		s.mu.Lock()
+		if s.capturing && len(s.stepEvents) > 0 {
+			last := &s.stepEvents[len(s.stepEvents)-1]
+			if len(last.Command) < bpftraceCommandLimit {
+				addition := "\n" + line
+				remaining := bpftraceCommandLimit - len(last.Command)
+				if len(addition) > remaining {
+					addition = addition[:remaining]
+				}
+				last.Command += addition
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (s *bpftraceSession) recordReady(line string) {
+	s.readyOnce.Do(func() {
+		now := time.Now().UTC()
+		if rawNsecs, ok := strings.CutPrefix(line, bpftraceReadyMarker+"\t"); ok {
+			if nsecs, err := strconv.ParseInt(strings.TrimSpace(rawNsecs), 10, 64); err == nil {
+				s.mu.Lock()
+				s.readyWall = now
+				s.readyNsecs = nsecs
+				s.hasReadyTS = true
+				s.mu.Unlock()
+			}
+		}
+		close(s.readyCh)
+	})
+}
+
+func (s *bpftraceSession) parseEvent(payload string) (Event, error) {
+	s.mu.Lock()
+	hasReadyTS := s.hasReadyTS
+	readyWall := s.readyWall
+	readyNsecs := s.readyNsecs
+	s.mu.Unlock()
+
+	return parseBpftraceEvent(payload, hasReadyTS, readyWall, readyNsecs)
+}
+
+func parseBpftraceEvent(line string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (Event, error) {
+	parts := strings.SplitN(line, "\t", 3)
+	if len(parts) < 2 {
 		return Event{}, fmt.Errorf("parse bpftrace event %q: expected timestamp and command", line)
 	}
 
@@ -328,11 +494,46 @@ func parseBpftraceEvent(line string) (Event, error) {
 		return Event{}, fmt.Errorf("parse bpftrace timestamp %q: %w", parts[0], err)
 	}
 
+	var executable string
+	var argv string
+	if len(parts) == 3 {
+		executable = strings.TrimSpace(parts[1])
+		argv = strings.TrimSpace(parts[2])
+	} else {
+		argv = strings.TrimSpace(parts[1])
+	}
+
+	timestamp := time.Now().UTC()
+	if hasReadyTS {
+		timestamp = readyWall.Add(time.Duration(nsecs - readyNsecs)).UTC()
+	}
+
 	return Event{
-		Kind:      EventKindProcessExec,
-		Command:   strings.TrimSpace(parts[1]),
-		Timestamp: time.Unix(0, nsecs).UTC(),
+		Kind:       EventKindProcessExec,
+		Executable: executable,
+		Command:    formatExecCommand(executable, argv),
+		Timestamp:  timestamp,
 	}, nil
+}
+
+func formatExecCommand(executable string, argv string) string {
+	if executable == "" {
+		return argv
+	}
+	if argv == "" {
+		return executable
+	}
+
+	firstArg := argv
+	if space := strings.IndexAny(argv, " \t"); space >= 0 {
+		firstArg = argv[:space]
+	}
+
+	if firstArg == executable || filepath.Base(firstArg) == filepath.Base(executable) {
+		return argv
+	}
+
+	return fmt.Sprintf("%s [argv: %s]", executable, argv)
 }
 
 func buildBpftraceScript(cgroupPath string) string {
@@ -340,15 +541,15 @@ func buildBpftraceScript(cgroupPath string) string {
 tracepoint:syscalls:sys_enter_execveat
 /cgroup == cgroupid(%q)/
 {
-  printf("%s%%llu\t", nsecs);
+  printf("%s%%llu\t%%s\t", nsecs, str(args.filename));
   join(args.argv, " ");
 }
 
-interval:ms:100
+interval:ms:20
 /@limier_ready == 0/
 {
   @limier_ready = 1;
-  printf("%s\n");
+  printf("%s\t%%llu\n", nsecs);
 }
 
 END
@@ -370,4 +571,41 @@ func isInterruptExit(err error) bool {
 	}
 
 	return waitStatus.Signaled() && waitStatus.Signal() == syscall.SIGINT
+}
+
+type limitedSyncBuffer struct {
+	mu    sync.Mutex
+	limit int
+	buf   bytes.Buffer
+}
+
+func newLimitedSyncBuffer(limit int) *limitedSyncBuffer {
+	return &limitedSyncBuffer{limit: limit}
+}
+
+func (b *limitedSyncBuffer) Write(data []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if b.limit <= 0 {
+		return len(data), nil
+	}
+
+	remaining := b.limit - b.buf.Len()
+	if remaining > 0 {
+		if len(data) > remaining {
+			_, _ = b.buf.Write(data[:remaining])
+		} else {
+			_, _ = b.buf.Write(data)
+		}
+	}
+
+	return len(data), nil
+}
+
+func (b *limitedSyncBuffer) String() string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.buf.String()
 }

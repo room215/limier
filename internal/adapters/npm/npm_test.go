@@ -1,11 +1,14 @@
 package npm
 
 import (
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/room215/limier/internal/adapter"
 )
 
 func TestUpdateDependencyVersionRewritesRegistrySpecAndPreservesUnrelatedDeps(t *testing.T) {
@@ -149,6 +152,34 @@ func TestUpdateDependencyVersionRejectsNonStringDependencySyntax(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "unsupported npm dependency syntax") {
 		t.Fatalf("updateDependencyVersion() error = %q, want unsupported syntax error", err)
+	}
+}
+
+func TestPrepareWorkspaceRejectsPathTraversalPackageName(t *testing.T) {
+	t.Parallel()
+
+	workspace := t.TempDir()
+	writePackageManifestAt(t, filepath.Join(workspace, manifestName), map[string]any{"name": "demo"})
+
+	_, err := npmAdapter{}.PrepareWorkspace(context.Background(), workspace, adapter.DependencySpec{
+		Package: "../../etc",
+		Version: "1.0.0",
+	})
+	if err == nil || !strings.Contains(err.Error(), "outside node_modules") {
+		t.Fatalf("PrepareWorkspace() error = %v, want outside node_modules error", err)
+	}
+}
+
+func writePackageManifestAt(t *testing.T, path string, manifest map[string]any) {
+	t.Helper()
+
+	data, err := json.MarshalIndent(manifest, "", "  ")
+	if err != nil {
+		t.Fatalf("json.MarshalIndent() error = %v", err)
+	}
+	data = append(data, '\n')
+	if err := os.WriteFile(path, data, 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
 	}
 }
 

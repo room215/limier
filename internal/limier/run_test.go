@@ -177,7 +177,7 @@ func TestRunSideSkipsInstalledVersionReadAfterFailedRun(t *testing.T) {
 
 	fixturePath := t.TempDir()
 	fakeDocker := writeFakeDockerBinary(t, `case "$1" in`,
-		`  create|start|rm) exit 0 ;;`,
+		`  run|rm) exit 0 ;;`,
 		`  exec) /bin/sh -lc "$5"; exit $? ;;`,
 		`  *) exit 1 ;;`,
 		`esac`,

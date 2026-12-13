@@ -109,21 +109,13 @@ func renderSurface(runReport report.Report, title string, findingLimit int) stri
 	} else if runReport.Telemetry.Status == report.TelemetryStatusDisabled {
 		lines = append(lines, "- Kernel-level telemetry was disabled, so this comparison requires human review.")
 		for _, hit := range runReport.RuleHits {
-			line := fmt.Sprintf("- %s matched `%s`", hit.Category, hit.RuleID)
-			if strings.TrimSpace(hit.Reason) != "" {
-				line += ": " + hit.Reason
-			}
-			lines = append(lines, line)
+			lines = append(lines, hit.FormatLine())
 		}
 	} else if len(runReport.RuleHits) == 0 {
 		lines = append(lines, "- No rules matched. This output mirrors the report-level verdict and recommendation.")
 	} else {
 		for _, hit := range runReport.RuleHits {
-			line := fmt.Sprintf("- %s matched `%s`", hit.Category, hit.RuleID)
-			if strings.TrimSpace(hit.Reason) != "" {
-				line += ": " + hit.Reason
-			}
-			lines = append(lines, line)
+			lines = append(lines, hit.FormatLine())
 		}
 	}
 

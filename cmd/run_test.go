@@ -72,6 +72,18 @@ func TestPolicyExitCodeRejectsUnknownFailOnRecommendation(t *testing.T) {
 	}
 }
 
+func TestPolicyExitCodeRejectsEmptyTokenFailOn(t *testing.T) {
+	t.Parallel()
+
+	exitCode, err := policyExitCode(verdict.RecommendationBlock, 1, " , ")
+	if err == nil {
+		t.Fatal("policyExitCode() error = nil, want error")
+	}
+	if exitCode != 2 {
+		t.Fatalf("exitCode = %d, want 2", exitCode)
+	}
+}
+
 func TestResolveRunPresetsMaterializesNPMDefaults(t *testing.T) {
 	t.Parallel()
 

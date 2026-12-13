@@ -45,15 +45,7 @@ export default defineConfig({
       {
         text: 'Project Notes',
         items: [
-          { text: 'Launch Readiness', link: '/launch-readiness' },
-          {
-            text: 'Product Development Plan',
-            link: '/product-development-plan-dependency-behavior-diff-limier-v4'
-          },
-          {
-            text: 'Business Plan',
-            link: '/business-plan-dependency-behavior-diff-limier-v3'
-          }
+          { text: 'Launch Readiness', link: '/launch-readiness' }
         ]
       }
     ],

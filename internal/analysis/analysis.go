@@ -168,24 +168,11 @@ func inconclusive(category report.DiagnosticCategory, code string, message strin
 func compareRuns(baseline report.Run, candidate report.Run, expectedExitCode int) []report.Finding {
 	var findings []report.Finding
 
-	candidateDiverged := candidate.ExitCode != expectedExitCode
-	exitCodeChanged := baseline.ExitCode != candidate.ExitCode
-
-	if candidateDiverged {
+	if candidate.ExitCode != expectedExitCode {
 		findings = append(findings, report.Finding{
 			ID:             nextFindingID(len(findings)),
 			Kind:           "candidate_failed_or_diverged",
 			Message:        fmt.Sprintf("candidate diverged from the scenario success criteria: expected exit code %d, got %d", expectedExitCode, candidate.ExitCode),
-			BaselineValue:  fmt.Sprintf("%d", baseline.ExitCode),
-			CandidateValue: fmt.Sprintf("%d", candidate.ExitCode),
-		})
-	}
-
-	if exitCodeChanged && !candidateDiverged {
-		findings = append(findings, report.Finding{
-			ID:             nextFindingID(len(findings)),
-			Kind:           "scenario_exit_code_changed",
-			Message:        fmt.Sprintf("scenario exit code changed from %d to %d", baseline.ExitCode, candidate.ExitCode),
 			BaselineValue:  fmt.Sprintf("%d", baseline.ExitCode),
 			CandidateValue: fmt.Sprintf("%d", candidate.ExitCode),
 		})
@@ -316,11 +303,7 @@ func matches(rule rules.Rule, finding report.Finding) bool {
 		return false
 	}
 
-	if strings.TrimSpace(rule.MessageContains) != "" && !strings.Contains(finding.Message, rule.MessageContains) {
-		return false
-	}
-
-	return true
+	return rule.MatchMessage(finding.Message)
 }
 
 type execEventKey struct {
@@ -466,10 +449,10 @@ func evidencePaths(paths ...string) []string {
 
 func signature(run report.Run) string {
 	type eventSignature struct {
-		Kind     string `json:"kind"`
-		Step     string `json:"step,omitempty"`
-		Command  string `json:"command,omitempty"`
-		ExitCode *int   `json:"exit_code,omitempty"`
+		Kind    string `json:"kind"`
+		Step    string `json:"step,omitempty"`
+		Command string `json:"command,omitempty"`
+		Count   int    `json:"count"`
 	}
 
 	type stepSignature struct {
@@ -489,12 +472,12 @@ func signature(run report.Run) string {
 		Events   []eventSignature `json:"events"`
 	}
 
-	signature := runSignature{
+	sig := runSignature{
 		ExitCode: run.ExitCode,
 	}
 
 	for _, step := range run.Steps {
-		signature.Steps = append(signature.Steps, stepSignature{
+		sig.Steps = append(sig.Steps, stepSignature{
 			Name:         step.Name,
 			Intent:       step.Intent,
 			Command:      step.Command,
@@ -506,15 +489,37 @@ func signature(run report.Run) string {
 		})
 	}
 
+	type eventKey struct {
+		Kind    string
+		Step    string
+		Command string
+	}
+	eventCounts := make(map[eventKey]int, len(run.Events))
 	for _, event := range run.Events {
-		signature.Events = append(signature.Events, eventSignature{
-			Kind:     event.Kind,
-			Step:     event.Step,
-			Command:  event.Command,
-			ExitCode: event.ExitCode,
+		eventCounts[eventKey{
+			Kind:    event.Kind,
+			Step:    event.Step,
+			Command: event.Command,
+		}]++
+	}
+	for key, count := range eventCounts {
+		sig.Events = append(sig.Events, eventSignature{
+			Kind:    key.Kind,
+			Step:    key.Step,
+			Command: key.Command,
+			Count:   count,
 		})
 	}
+	sort.Slice(sig.Events, func(i int, j int) bool {
+		if sig.Events[i].Kind != sig.Events[j].Kind {
+			return sig.Events[i].Kind < sig.Events[j].Kind
+		}
+		if sig.Events[i].Step != sig.Events[j].Step {
+			return sig.Events[i].Step < sig.Events[j].Step
+		}
+		return sig.Events[i].Command < sig.Events[j].Command
+	})
 
-	data, _ := json.Marshal(signature)
+	data, _ := json.Marshal(sig)
 	return string(data)
 }

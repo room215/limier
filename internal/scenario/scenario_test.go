@@ -148,6 +148,24 @@ func TestRepositorySampleScenarioLoads(t *testing.T) {
 	}
 }
 
+func TestValidateRejectsDuplicateStepNames(t *testing.T) {
+	t.Parallel()
+
+	_, err := Load(writeScenario(t, `
+version: 1
+name: dup-steps
+steps:
+  - name: install
+    run: install
+  - name: install
+    run: exercise
+    command: echo ok
+`))
+	if err == nil || !strings.Contains(err.Error(), "steps[1].name duplicates steps[0]") {
+		t.Fatalf("Load() error = %v, want duplicate step name error", err)
+	}
+}
+
 func writeScenario(t *testing.T, contents string) string {
 	t.Helper()
 

@@ -150,6 +150,59 @@ func TestRunGitHubCIFailsClosedWhenDependabotMetadataFails(t *testing.T) {
 	}
 }
 
+func TestRunGitHubCIPreservesRerunExitCodeWhenFailOnEmpty(t *testing.T) {
+	t.Parallel()
+
+	outputDir := filepath.Join(t.TempDir(), "limier")
+	err := runGitHubCI(t.Context(), githubCIOptions{
+		outputDir:       outputDir,
+		failOn:          "",
+		metadataOutcome: "failure",
+		prAuthor:        "dependabot[bot]",
+		getenv:          emptyCIEnv,
+	})
+	requireExitCode(t, err, 2)
+}
+
+func TestRunGitHubCIOverwritesStaleOutputsInReusedOutputDir(t *testing.T) {
+	t.Parallel()
+
+	outputDir := filepath.Join(t.TempDir(), "limier")
+	if err := os.MkdirAll(outputDir, 0o755); err != nil {
+		t.Fatalf("MkdirAll() error = %v", err)
+	}
+	for _, name := range []string{"build-summary.md", "summary.md", "comment.md"} {
+		if err := os.WriteFile(filepath.Join(outputDir, name), []byte("stale output from old run\n"), 0o644); err != nil {
+			t.Fatalf("WriteFile(%q) error = %v", name, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(outputDir, "pr.txt"), []byte("999\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile(pr.txt) error = %v", err)
+	}
+
+	if err := runGitHubCI(t.Context(), githubCIOptions{
+		outputDir:              outputDir,
+		failOn:                 "block,rerun",
+		dependencyFilesChanged: "false",
+		getenv:                 emptyCIEnv,
+	}); err != nil {
+		t.Fatalf("runGitHubCI() error = %v", err)
+	}
+
+	for _, name := range []string{"build-summary.md", "summary.md", "comment.md"} {
+		data, err := os.ReadFile(filepath.Join(outputDir, name))
+		if err != nil {
+			t.Fatalf("ReadFile(%q) error = %v", name, err)
+		}
+		if strings.Contains(string(data), "stale output") || !strings.Contains(string(data), "not_applicable") {
+			t.Fatalf("%s = %q, want fresh not_applicable output", name, string(data))
+		}
+	}
+	if _, err := os.Stat(filepath.Join(outputDir, "pr.txt")); !os.IsNotExist(err) {
+		t.Fatalf("stale pr.txt still exists (err=%v)", err)
+	}
+}
+
 func TestRunGitHubCIWritesStatusWhenRunFails(t *testing.T) {
 	t.Parallel()
 

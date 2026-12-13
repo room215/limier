@@ -60,6 +60,7 @@ Each rule supports:
 - `finding`: required finding kind to match
 - `step`: optional step name filter
 - `message_contains`: optional substring match
+- `message_regex`: optional Go regular expression match
 - `reason`: optional human-readable explanation
 
 ## Common Finding Kinds
@@ -70,7 +71,6 @@ Current findings you are most likely to write rules for include:
 - `missing_process_exec`
 - `process_exec_count_changed`
 - `candidate_failed_or_diverged`
-- `scenario_exit_code_changed`
 - `step_exit_code_changed`
 - `step_stdout_changed`
 - `step_stderr_changed`
