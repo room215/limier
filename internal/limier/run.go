@@ -336,6 +336,21 @@ type runManager interface {
 }
 
 func executeSides(ctx context.Context, baselineReq sideRequest, candidateReq sideRequest) (report.Side, report.Side, []string, *report.Diagnostic) {
+	// Scenarios with writable extra mounts share host directories between sides;
+	// keep those sequential so baseline and candidate cannot race on shared files.
+	if hasWritableMount(baselineReq.Mounts) || hasWritableMount(candidateReq.Mounts) {
+		baseline, baselineFiles, baselineDiagnostic := runSide(ctx, baselineReq)
+		if baselineDiagnostic != nil {
+			return baseline, report.Side{RequestedVersion: candidateReq.Version}, baselineFiles, baselineDiagnostic
+		}
+
+		candidate, candidateFiles, candidateDiagnostic := runSide(ctx, candidateReq)
+		evidenceFiles := make([]string, 0, len(baselineFiles)+len(candidateFiles))
+		evidenceFiles = append(evidenceFiles, baselineFiles...)
+		evidenceFiles = append(evidenceFiles, candidateFiles...)
+		return baseline, candidate, evidenceFiles, candidateDiagnostic
+	}
+
 	runCtx, cancelRun := context.WithCancel(ctx)
 	defer cancelRun()
 
@@ -395,6 +410,15 @@ func executeSides(ctx context.Context, baselineReq sideRequest, candidateReq sid
 	return baseline, candidate, evidenceFiles, candidateDiagnostic
 }
 
+func hasWritableMount(mounts []docker.Mount) bool {
+	for _, mount := range mounts {
+		if !mount.ReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
 func runSide(ctx context.Context, request sideRequest) (report.Side, []string, *report.Diagnostic) {
 	sideReport := report.Side{
 		RequestedVersion: request.Version,
@@ -417,6 +441,9 @@ func runSide(ctx context.Context, request sideRequest) (report.Side, []string, *
 	}
 
 	for runIndex := 1; runIndex <= request.Scenario.Repeats; runIndex++ {
+		// Wait for the prior repeat's workspace removal before cloning the next repeat so
+		// peak disk usage stays bounded to one workspace per side.
+		cleanupWG.Wait()
 		workspace, cleanup, err := cloneFixture(request.FixturePath, request.Adapter.Ecosystem())
 		if err != nil {
 			var symlinkErr *fsutil.SymlinkError
@@ -633,6 +660,24 @@ func classifyRuntimeDiagnostic(side string, runEvidenceDir string, err error) *r
 func cloneFixture(fixturePath string, ecosystem string) (string, func(), error) {
 	baseDir := strings.TrimSpace(os.Getenv("LIMIER_WORKSPACE_DIR"))
 	if baseDir != "" {
+		absBaseDir, err := filepath.Abs(baseDir)
+		if err != nil {
+			return "", nil, fmt.Errorf("resolve LIMIER_WORKSPACE_DIR %q: %w", baseDir, err)
+		}
+		baseDir = filepath.Clean(absBaseDir)
+
+		resolvedFixture, err := resolvePathWithExistingAncestor(fixturePath)
+		if err != nil {
+			return "", nil, fmt.Errorf("resolve fixture path %q: %w", fixturePath, err)
+		}
+		resolvedBase, err := resolvePathWithExistingAncestor(baseDir)
+		if err != nil {
+			return "", nil, fmt.Errorf("resolve LIMIER_WORKSPACE_DIR %q: %w", baseDir, err)
+		}
+		if pathWithinDir(resolvedFixture, resolvedBase) {
+			return "", nil, fmt.Errorf("LIMIER_WORKSPACE_DIR %q must not be equal to or inside fixture %q", baseDir, fixturePath)
+		}
+
 		if err := os.MkdirAll(baseDir, 0o755); err != nil {
 			return "", nil, fmt.Errorf("create workspace base directory %q: %w", baseDir, err)
 		}
@@ -656,6 +701,43 @@ func cloneFixture(fixturePath string, ecosystem string) (string, func(), error) 
 	return workspace, func() {
 		_ = os.RemoveAll(workspace)
 	}, nil
+}
+
+func resolvePathWithExistingAncestor(path string) (string, error) {
+	absPath, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	absPath = filepath.Clean(absPath)
+
+	current := absPath
+	var missing []string
+	for {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved), nil
+		}
+		if !os.IsNotExist(err) {
+			return absPath, nil
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return absPath, nil
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
+	}
+}
+
+func pathWithinDir(dir string, candidate string) bool {
+	rel, err := filepath.Rel(dir, candidate)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)))
 }
 
 func resolveSteps(manifest scenario.Manifest, adapter adapter.Adapter, prepared adapter.PreparedWorkspace) ([]docker.Step, error) {

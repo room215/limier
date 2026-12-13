@@ -13,6 +13,7 @@ cd "$ROOT_DIR"
 
 mkdir -p "$OUTPUT_DIR"
 mkdir -p "$ROOT_DIR/bin"
+rm -f "$REPORT_PATH" "$SUMMARY_PATH" "$RENDER_OUTPUT"
 
 go build -o ./bin/limier .
 
