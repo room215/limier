@@ -149,7 +149,7 @@ func TestRunGitHubCIB1UsesPRHeadSHAAndNeverFallsBackToHEAD(t *testing.T) {
 		t.Fatal("called[0].denyMounts = false, want true")
 	}
 
-	// Missing head.sha on a PR event must fail closed (rerun), not fall back to HEAD.
+	// Missing head.sha on a PR event must fail closed (rerun), even if LIMIER_CI_HEAD_REF=HEAD is set.
 	missingHeadEvent := filepath.Join(t.TempDir(), "missing-head.json")
 	writeCITestFile(t, missingHeadEvent, `{"pull_request":{"number":43,"base":{"sha":"`+baseSHA+`"}}}`)
 	outMissing := filepath.Join(t.TempDir(), "missing")
@@ -158,8 +158,9 @@ func TestRunGitHubCIB1UsesPRHeadSHAAndNeverFallsBackToHEAD(t *testing.T) {
 		failOn:    "block,rerun",
 		repoDir:   repo,
 		getenv: mapCIEnv(map[string]string{
-			"GITHUB_EVENT_NAME": "pull_request",
-			"GITHUB_EVENT_PATH": missingHeadEvent,
+			"GITHUB_EVENT_NAME":  "pull_request",
+			"GITHUB_EVENT_PATH":  missingHeadEvent,
+			"LIMIER_CI_HEAD_REF": "HEAD",
 		}),
 	})
 	requireExitCode(t, err, 2)

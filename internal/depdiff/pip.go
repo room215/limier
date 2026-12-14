@@ -17,6 +17,7 @@ type pipDepSpec struct {
 	name        string
 	extras      string // normalized sorted comma-separated extras, e.g. "socks,security"
 	rawSpec     string
+	sourceSig   string // canonical source fields for non-registry tables (not printed to avoid leaking credentials)
 	marker      string
 	hashes      string // sorted comma-joined --hash=... values
 	version     string
@@ -242,6 +243,14 @@ func diffPIPManifestPackage(result *Result, filePath string, canonKey string, ba
 	}
 
 	if b.hasExact && h.hasExact {
+		if cmp, ok := compareVersion("pip", h.version, b.version); ok && cmp < 0 {
+			result.Issues = append(result.Issues, Issue{
+				Ecosystem: "pip",
+				Package:   displayName,
+				File:      filePath,
+				Message:   fmt.Sprintf("pip dependency %s downgraded from %s to %s in %s", displayName, b.version, h.version, filePath),
+			})
+		}
 		if len(matchingLock) > 0 {
 			for _, lu := range matchingLock {
 				if lu.CandidateVersion != h.version {
@@ -270,19 +279,11 @@ func diffPIPManifestPackage(result *Result, filePath string, canonKey string, ba
 			CandidateVersion: h.version,
 			SourceFiles:      []string{filePath},
 		})
-		if cmp, ok := compareVersion("pip", h.version, b.version); ok && cmp < 0 {
-			result.Issues = append(result.Issues, Issue{
-				Ecosystem: "pip",
-				Package:   displayName,
-				File:      filePath,
-				Message:   fmt.Sprintf("pip dependency %s downgraded from %s to %s in %s", displayName, b.version, h.version, filePath),
-			})
-		}
 		return
 	}
 
-	// Non-exact range (e.g. >=2.31.0 -> >=2.32.0, ~=, ^): accepted ONLY when a changed lockfile resolved a clean Upgrade (H4).
-	if len(matchingLock) == 1 {
+	// Non-exact range (e.g. >=2.31.0 -> >=2.32.0, ~=, ^): accepted ONLY when a changed lockfile resolved a compatible clean Upgrade (H4).
+	if len(matchingLock) == 1 && pipRangeCompatible(h.rawSpec, matchingLock[0].CandidateVersion) {
 		result.Upgrades = append(result.Upgrades, Upgrade{
 			Ecosystem:        "pip",
 			Package:          matchingLock[0].Package,
@@ -576,11 +577,15 @@ func parsePyprojectTOML(data []byte) (map[string][]pipDepSpec, map[string]any, e
 								hasExact: exact,
 							})
 						case map[string]any:
-							for _, badKey := range []string{"path", "git", "url", "source", "rev", "branch", "tag"} {
+							extras := normalizeExtrasAny(v["extras"])
+							poetrySourceKeys := []string{"path", "git", "url", "source", "rev", "branch", "tag", "subdirectory"}
+							for _, badKey := range poetrySourceKeys {
 								if _, has := v[badKey]; has {
 									deps[key] = append(deps[key], pipDepSpec{
 										name:        name,
+										extras:      extras,
 										rawSpec:     badKey,
+										sourceSig:   canonicalSourceSignature(v, poetrySourceKeys),
 										nonRegistry: true,
 									})
 									return
@@ -591,9 +596,16 @@ func parsePyprojectTOML(data []byte) (map[string][]pipDepSpec, map[string]any, e
 								ver, exact := normalizeExactPoetryPin(trimmed)
 								deps[key] = append(deps[key], pipDepSpec{
 									name:     name,
+									extras:   extras,
 									rawSpec:  trimmed,
 									version:  ver,
 									hasExact: exact,
+								})
+							} else {
+								deps[key] = append(deps[key], pipDepSpec{
+									name:    name,
+									extras:  extras,
+									rawSpec: "*",
 								})
 							}
 						}
@@ -722,12 +734,16 @@ func parsePipfileTOML(data []byte) (map[string][]pipDepSpec, map[string]any, err
 					hasExact: exact,
 				})
 			case map[string]any:
+				extras := normalizeExtrasAny(v["extras"])
+				pipfileSourceKeys := []string{"git", "path", "file", "editable", "index", "ref", "vcs", "hg", "svn", "bzr", "subdirectory"}
 				bad := false
-				for _, badKey := range []string{"git", "path", "file", "editable", "index", "ref", "vcs", "hg", "svn", "bzr"} {
+				for _, badKey := range pipfileSourceKeys {
 					if _, has := v[badKey]; has {
 						deps[key] = append(deps[key], pipDepSpec{
 							name:        name,
+							extras:      extras,
 							rawSpec:     badKey,
+							sourceSig:   canonicalSourceSignature(v, pipfileSourceKeys),
 							nonRegistry: true,
 						})
 						bad = true
@@ -742,6 +758,7 @@ func parsePipfileTOML(data []byte) (map[string][]pipDepSpec, map[string]any, err
 					ver, exact := normalizeExactPIPManifestPin(trimmed)
 					deps[key] = append(deps[key], pipDepSpec{
 						name:     name,
+						extras:   extras,
 						rawSpec:  trimmed,
 						version:  ver,
 						hasExact: exact,
@@ -750,6 +767,7 @@ func parsePipfileTOML(data []byte) (map[string][]pipDepSpec, map[string]any, err
 					// Pipenv treats a table entry without version (e.g. {extras = ["x"]}) as "*".
 					deps[key] = append(deps[key], pipDepSpec{
 						name:    name,
+						extras:  extras,
 						rawSpec: "*",
 					})
 				}
@@ -1186,6 +1204,23 @@ func unionPipSliceKeys(a map[string][]pipDepSpec, b map[string][]pipDepSpec) []s
 	}
 	sort.Strings(out)
 	return out
+}
+
+func normalizeExtrasAny(raw any) string {
+	items, ok := raw.([]any)
+	if !ok || len(items) == 0 {
+		return ""
+	}
+	cleaned := make([]string, 0, len(items))
+	for _, item := range items {
+		if s, ok := item.(string); ok {
+			if n := normalizePEP503Name(s); n != "" {
+				cleaned = append(cleaned, n)
+			}
+		}
+	}
+	sort.Strings(cleaned)
+	return strings.Join(cleaned, ",")
 }
 
 func stringSlicesEqual(a []string, b []string) bool {

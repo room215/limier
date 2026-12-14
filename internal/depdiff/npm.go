@@ -139,6 +139,14 @@ func extractNPMChanges(changes []FileChange) Result {
 					if cur == cand {
 						continue
 					}
+					if cmp, ok := compareVersion("npm", cand, cur); ok && cmp < 0 {
+						result.Issues = append(result.Issues, Issue{
+							Ecosystem: "npm",
+							Package:   name,
+							File:      mf.Path,
+							Message:   fmt.Sprintf("npm dependency %s downgraded from %s to %s in %s", name, cur, cand, mf.Path),
+						})
+					}
 					if len(matchingLock) > 0 {
 						// Cross-check exact pin against lockfile candidate(s).
 						mismatch := false
@@ -173,19 +181,11 @@ func extractNPMChanges(changes []FileChange) Result {
 						CandidateVersion: cand,
 						SourceFiles:      []string{mf.Path},
 					})
-					if cmp, ok := compareVersion("npm", cand, cur); ok && cmp < 0 {
-						result.Issues = append(result.Issues, Issue{
-							Ecosystem: "npm",
-							Package:   name,
-							File:      mf.Path,
-							Message:   fmt.Sprintf("npm dependency %s downgraded from %s to %s in %s", name, cur, cand, mf.Path),
-						})
-					}
 					continue
 				}
 
-				// Range spec (e.g., ^1.0.0 -> ^1.1.0): accepted ONLY when a changed lockfile resolved a clean Upgrade (H4).
-				if len(matchingLock) == 1 {
+				// Range spec (e.g., ^1.0.0 -> ^1.1.0): accepted ONLY when a changed lockfile resolved a compatible clean Upgrade (H4).
+				if len(matchingLock) == 1 && semverRangeCompatible(headSpec, matchingLock[0].CandidateVersion, false) {
 					result.Upgrades = append(result.Upgrades, Upgrade{
 						Ecosystem:        "npm",
 						Package:          name,

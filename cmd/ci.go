@@ -593,6 +593,13 @@ func resolveDependencyPlan(ctx context.Context, options githubCIOptions, event g
 	isPREvent := eventName == "pull_request" || eventName == "pull_request_target" ||
 		event.PullRequest.Base.SHA != "" || event.PullRequest.Head.SHA != "" || event.PullRequest.Number != 0
 
+	// B1: On pull request events, validate payload SHAs before applying flag/env precedence so
+	// environment defaults such as LIMIER_CI_HEAD_REF=HEAD cannot mask a missing PR head SHA.
+	if isPREvent && (strings.TrimSpace(event.PullRequest.Base.SHA) == "" || strings.TrimSpace(event.PullRequest.Head.SHA) == "") {
+		msg := "Pull request event is missing pull_request.base.sha or pull_request.head.sha; cannot safely inspect the PR diff."
+		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, errors.New(msg)
+	}
+
 	baseRef := firstNonEmpty(
 		options.baseRef,
 		options.getEnv("LIMIER_CI_BASE_REF"),
@@ -614,14 +621,7 @@ func resolveDependencyPlan(ctx context.Context, options githubCIOptions, event g
 		return resolveSingleOverrideUpgrade(overrideEcosystem, overridePackage, overrideCurrent, overrideCandidate, prNumber)
 	}
 
-	// B1: On pull request events, always require explicit PR base and head SHAs — never fall back
-	// to HEAD, which points at the base branch on pull_request_target or ref: main checkouts.
-	if isPREvent {
-		if baseRef == "" || headRef == "" {
-			msg := "Pull request event is missing pull_request.base.sha or pull_request.head.sha; cannot safely inspect the PR diff."
-			return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, errors.New(msg)
-		}
-	} else if baseRef != "" && headRef == "" {
+	if !isPREvent && baseRef != "" && headRef == "" {
 		headRef = "HEAD"
 	}
 

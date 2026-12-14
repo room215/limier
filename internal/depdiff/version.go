@@ -2,6 +2,7 @@ package depdiff
 
 import (
 	"encoding/json"
+	"fmt"
 	"math/big"
 	"net/url"
 	"regexp"
@@ -476,4 +477,111 @@ func isDefaultCratesIOSource(source string) bool {
 	return s == "registry+https://github.com/rust-lang/crates.io-index" ||
 		s == "sparse+https://index.crates.io/" ||
 		s == "sparse+https://index.crates.io"
+}
+
+// canonicalSourceSignature serializes only the source-identifying fields of a TOML/JSON
+// dependency table so changes like path="../a" -> path="../b" or rev="1" -> rev="2" are
+// reliably detected without exposing credential-bearing values in diagnostics.
+func canonicalSourceSignature(table map[string]any, keys []string) string {
+	subset := make(map[string]any, len(keys))
+	for _, k := range keys {
+		if v, ok := table[k]; ok {
+			subset[k] = v
+		}
+	}
+	b, err := json.Marshal(subset)
+	if err != nil {
+		return fmt.Sprintf("%v", subset)
+	}
+	return string(b)
+}
+
+// semverRangeCompatible checks common single-bound npm/Cargo semver range expressions
+// (^x.y.z, ~x.y.z, >=x.y.z, =x.y.z, or Cargo bare x.y.z) against a concrete candidate version.
+// Returns false if the candidate definitely violates the constraint, or true if compatible or complex.
+func semverRangeCompatible(spec string, candidate string, bareIsCaret bool) bool {
+	s := strings.TrimSpace(spec)
+	if s == "" || strings.ContainsAny(s, ",| ") {
+		return true
+	}
+	cand, ok := parseSemver(candidate)
+	if !ok {
+		return false
+	}
+
+	kind := ""
+	verStr := s
+	switch {
+	case strings.HasPrefix(s, "^"):
+		kind = "^"
+		verStr = strings.TrimSpace(strings.TrimPrefix(s, "^"))
+	case strings.HasPrefix(s, "~"):
+		kind = "~"
+		verStr = strings.TrimSpace(strings.TrimPrefix(s, "~"))
+	case strings.HasPrefix(s, ">="):
+		kind = ">="
+		verStr = strings.TrimSpace(strings.TrimPrefix(s, ">="))
+	case strings.HasPrefix(s, "="):
+		kind = "="
+		verStr = strings.TrimSpace(strings.TrimPrefix(s, "="))
+	case bareIsCaret:
+		kind = "^"
+	default:
+		kind = "="
+	}
+
+	base, ok := parseSemver(verStr)
+	if !ok {
+		return true
+	}
+	cmp, ok := compareSemver(candidate, verStr)
+	if !ok {
+		return false
+	}
+	switch kind {
+	case "=":
+		return cmp == 0
+	case ">=":
+		return cmp >= 0
+	case "~":
+		return cmp >= 0 && cand.major.Cmp(base.major) == 0 && cand.minor.Cmp(base.minor) == 0
+	case "^":
+		if cmp < 0 {
+			return false
+		}
+		if base.major.Sign() > 0 {
+			return cand.major.Cmp(base.major) == 0
+		}
+		if base.minor.Sign() > 0 {
+			return cand.major.Sign() == 0 && cand.minor.Cmp(base.minor) == 0
+		}
+		return cand.major.Sign() == 0 && cand.minor.Sign() == 0 && cand.patch.Cmp(base.patch) == 0
+	default:
+		return true
+	}
+}
+
+// pipRangeCompatible checks simple single-comparator PEP 440 specs (==, ===, >=, ~=, ^)
+// against a resolved candidate version. Returns false if the candidate clearly violates it.
+func pipRangeCompatible(spec string, candidate string) bool {
+	s := strings.TrimSpace(spec)
+	if s == "" || strings.ContainsAny(s, ",|") {
+		return true
+	}
+	for _, op := range []string{"===", "==", ">=", "~=", "^"} {
+		if strings.HasPrefix(s, op) {
+			verStr := strings.TrimSpace(strings.TrimPrefix(s, op))
+			cmp, ok := comparePEP440(candidate, verStr)
+			if !ok {
+				return true
+			}
+			switch op {
+			case "===", "==":
+				return cmp == 0
+			case ">=", "~=", "^":
+				return cmp >= 0
+			}
+		}
+	}
+	return true
 }

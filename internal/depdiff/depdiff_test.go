@@ -641,6 +641,40 @@ packages:
 	t.Run("M1 & M4 & B7: downgrade flagged, invalid lockfile package name rejected, whole lockfile add/delete emits 1 issue", func(t *testing.T) {
 		t.Parallel()
 
+		// Manifest exact downgrade is flagged even when lockfile baseline was lower.
+		resManifestDown := ExtractChanges([]FileChange{
+			{
+				Path:        "package.json",
+				Status:      "M",
+				BaseContent: []byte(`{"dependencies":{"left-pad":"2.0.0"}}`),
+				HeadContent: []byte(`{"dependencies":{"left-pad":"1.5.0"}}`),
+			},
+			{
+				Path:        "package-lock.json",
+				Status:      "M",
+				BaseContent: []byte(`{"lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.0.0","resolved":"https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz","integrity":"sha512-1"}}}`),
+				HeadContent: []byte(`{"lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.5.0","resolved":"https://registry.npmjs.org/left-pad/-/left-pad-1.5.0.tgz","integrity":"sha512-2"}}}`),
+			},
+		})
+		assertIssueContains(t, resManifestDown.Issues, "downgraded from 2.0.0 to 1.5.0")
+
+		// Manifest range ^1.0.0 -> ^3.0.0 is NOT satisfied by lockfile candidate 2.0.0.
+		resRangeMismatch := ExtractChanges([]FileChange{
+			{
+				Path:        "package.json",
+				Status:      "M",
+				BaseContent: []byte(`{"dependencies":{"left-pad":"^1.0.0"}}`),
+				HeadContent: []byte(`{"dependencies":{"left-pad":"^3.0.0"}}`),
+			},
+			{
+				Path:        "package-lock.json",
+				Status:      "M",
+				BaseContent: []byte(`{"lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.0.0","resolved":"https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz","integrity":"sha512-1"}}}`),
+				HeadContent: []byte(`{"lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"2.0.0","resolved":"https://registry.npmjs.org/left-pad/-/left-pad-2.0.0.tgz","integrity":"sha512-2"}}}`),
+			},
+		})
+		assertIssueContains(t, resRangeMismatch.Issues, "not an exact pin")
+
 		resDown := ExtractChanges([]FileChange{{
 			Path:        "package.json",
 			Status:      "M",
@@ -893,6 +927,16 @@ six = "==1.17.0"
 			HeadContent: []byte("[packages]\nsix = \"==1.16.0\"\nevilpkg = {extras = [\"x\"]}\n"),
 		}})
 		assertIssueContains(t, resPipfileNoVer.Issues, "added pip dependency evilpkg")
+
+		// Pipfile path target change and extras change are both caught.
+		resPipfilePathAndExtras := ExtractChanges([]FileChange{{
+			Path:        "Pipfile",
+			Status:      "M",
+			BaseContent: []byte("[packages]\nlib = {path = \"../lib-a\"}\nrequests = {version = \"==2.32.0\"}\n"),
+			HeadContent: []byte("[packages]\nlib = {path = \"../lib-b\"}\nrequests = {version = \"==2.32.0\", extras = [\"socks\"]}\n"),
+		}})
+		assertIssueContains(t, resPipfilePathAndExtras.Issues, "lib uses non-registry")
+		assertIssueContains(t, resPipfilePathAndExtras.Issues, "changed extras")
 	})
 }
 
@@ -1002,6 +1046,36 @@ source = "git+https://evil.example/serde#deadbeef"
 			t.Fatalf("resBare.Upgrades = %#v, want none without Cargo.lock", resBare.Upgrades)
 		}
 		assertIssueContains(t, resBare.Issues, "not an exact '=x.y.z' pin")
+
+		// Cargo path change (path = "../a" -> "../b") is caught without leaking path value;
+		// unchanged path produces no issue.
+		resPathChange := ExtractChanges([]FileChange{{
+			Path:        "Cargo.toml",
+			Status:      "M",
+			BaseContent: []byte("[dependencies]\nutil = { path = \"../util-a\" }\nsame = { path = \"../same\" }\n"),
+			HeadContent: []byte("[dependencies]\nutil = { path = \"../util-b\" }\nsame = { path = \"../same\" }\n"),
+		}})
+		if len(resPathChange.Issues) != 1 {
+			t.Fatalf("resPathChange.Issues = %#v, want 1 issue for util only", resPathChange.Issues)
+		}
+		assertIssueContains(t, resPathChange.Issues, "util uses non-registry")
+
+		// Workspace inheritance switch to mismatched exact pin is flagged.
+		resWSMismatch := ExtractChanges([]FileChange{
+			{
+				Path:        "Cargo.toml",
+				Status:      "M",
+				BaseContent: []byte("[dependencies]\nserde = { workspace = true }\n"),
+				HeadContent: []byte("[dependencies]\nserde = \"=3.0.0\"\n"),
+			},
+			{
+				Path:        "Cargo.lock",
+				Status:      "M",
+				BaseContent: []byte("[[package]]\nname = \"serde\"\nversion = \"1.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"a\"\n"),
+				HeadContent: []byte("[[package]]\nname = \"serde\"\nversion = \"2.0.0\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\nchecksum = \"b\"\n"),
+			},
+		})
+		assertIssueContains(t, resWSMismatch.Issues, "changed workspace inheritance")
 	})
 }
 

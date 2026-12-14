@@ -14,6 +14,7 @@ type cargoDepSpec struct {
 	alias       string
 	name        string
 	rawSpec     string
+	sourceSig   string // canonical source fields for non-registry entries (not printed to avoid leaking credentials)
 	version     string
 	hasExact    bool
 	nonRegistry bool
@@ -159,22 +160,31 @@ func extractCargoChanges(changes []FileChange) Result {
 					continue
 				}
 				if baseSpec.workspace != headSpec.workspace {
-					// Switching between workspace = true and an inline spec.
+					// Switching between workspace = true and an inline spec: validate inline constraint against lockfile.
 					if len(lockByCrate[crateName]) == 1 {
-						result.Upgrades = append(result.Upgrades, Upgrade{
-							Ecosystem:        "cargo",
-							Package:          crateName,
-							CurrentVersion:   lockByCrate[crateName][0].CurrentVersion,
-							CandidateVersion: lockByCrate[crateName][0].CandidateVersion,
-							SourceFiles:      []string{mf.Path},
-						})
-						continue
+						lu := lockByCrate[crateName][0]
+						inlineMatches := true
+						if headSpec.hasExact && lu.CandidateVersion != headSpec.version {
+							inlineMatches = false
+						} else if !headSpec.workspace && !headSpec.hasExact && !semverRangeCompatible(headSpec.rawSpec, lu.CandidateVersion, true) {
+							inlineMatches = false
+						}
+						if inlineMatches {
+							result.Upgrades = append(result.Upgrades, Upgrade{
+								Ecosystem:        "cargo",
+								Package:          crateName,
+								CurrentVersion:   lu.CurrentVersion,
+								CandidateVersion: lu.CandidateVersion,
+								SourceFiles:      []string{mf.Path},
+							})
+							continue
+						}
 					}
 					result.Issues = append(result.Issues, Issue{
 						Ecosystem: "cargo",
 						Package:   crateName,
 						File:      mf.Path,
-						Message:   fmt.Sprintf("cargo dependency %s changed workspace inheritance in %s without a resolved Cargo.lock transition", crateName, mf.Path),
+						Message:   fmt.Sprintf("cargo dependency %s changed workspace inheritance in %s without a matching Cargo.lock transition", crateName, mf.Path),
 					})
 					continue
 				}
@@ -183,6 +193,14 @@ func extractCargoChanges(changes []FileChange) Result {
 				if baseSpec.hasExact && headSpec.hasExact {
 					if baseSpec.version == headSpec.version {
 						continue
+					}
+					if cmp, ok := compareVersion("cargo", headSpec.version, baseSpec.version); ok && cmp < 0 {
+						result.Issues = append(result.Issues, Issue{
+							Ecosystem: "cargo",
+							Package:   crateName,
+							File:      mf.Path,
+							Message:   fmt.Sprintf("cargo dependency %s downgraded from %s to %s in %s", crateName, baseSpec.version, headSpec.version, mf.Path),
+						})
 					}
 					if len(matchingLock) > 0 {
 						for _, lu := range matchingLock {
@@ -212,19 +230,11 @@ func extractCargoChanges(changes []FileChange) Result {
 						CandidateVersion: headSpec.version,
 						SourceFiles:      []string{mf.Path},
 					})
-					if cmp, ok := compareVersion("cargo", headSpec.version, baseSpec.version); ok && cmp < 0 {
-						result.Issues = append(result.Issues, Issue{
-							Ecosystem: "cargo",
-							Package:   crateName,
-							File:      mf.Path,
-							Message:   fmt.Sprintf("cargo dependency %s downgraded from %s to %s in %s", crateName, baseSpec.version, headSpec.version, mf.Path),
-						})
-					}
 					continue
 				}
 
-				// Range spec (including bare "1.2.3" which means "^1.2.3"): accepted ONLY when Cargo.lock resolved a clean Upgrade (H4).
-				if len(matchingLock) == 1 {
+				// Range spec (including bare "1.2.3" which means "^1.2.3"): accepted ONLY when Cargo.lock resolved a compatible clean Upgrade (H4).
+				if len(matchingLock) == 1 && semverRangeCompatible(headSpec.rawSpec, matchingLock[0].CandidateVersion, true) {
 					result.Upgrades = append(result.Upgrades, Upgrade{
 						Ecosystem:        "cargo",
 						Package:          crateName,
@@ -286,8 +296,9 @@ func parseCargoTOML(data []byte) (map[string]cargoDepSpec, map[string]any, error
 				if renamed, ok := v["package"].(string); ok && strings.TrimSpace(renamed) != "" {
 					pkgName = strings.TrimSpace(renamed)
 				}
+				cargoSourceKeys := []string{"path", "git", "branch", "tag", "rev", "registry", "registry-index"}
 				badKey := ""
-				for _, k := range []string{"path", "git", "branch", "tag", "rev", "registry", "registry-index"} {
+				for _, k := range cargoSourceKeys {
 					if _, has := v[k]; has {
 						badKey = k
 						break
@@ -299,6 +310,7 @@ func parseCargoTOML(data []byte) (map[string]cargoDepSpec, map[string]any, error
 						alias:       aliasKey,
 						name:        pkgName,
 						rawSpec:     badKey,
+						sourceSig:   canonicalSourceSignature(v, cargoSourceKeys),
 						nonRegistry: true,
 					}
 					continue
