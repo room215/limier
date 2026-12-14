@@ -222,29 +222,81 @@ jobs:
             any(.rule_hits[]; .category == "hard_block" and .rule_id == "hard-block-sensitive-credential-access")
           ' "$out/report.json"
 
-      - name: E2E ci github git-diff discovery without Dependabot metadata
+      - name: E2E ci github diff-first plan-only and lockfile-backed review
         run: |
           set -euo pipefail
           repo="$RUNNER_TEMP/e2e-git-diff/repo"
           event="$RUNNER_TEMP/e2e-git-diff/event.json"
+          gh_out="$RUNNER_TEMP/e2e-git-diff/github_output.txt"
           out="$RUNNER_TEMP/e2e-git-diff/out"
           mkdir -p "$repo"
           git -C "$repo" init -q
           git -C "$repo" config user.email limier@example.test
           git -C "$repo" config user.name "Limier CI"
-          printf '{"dependencies":{"left-pad":"1.0.0"}}\n' > "$repo/package.json"
-          git -C "$repo" add package.json
+          printf '{"dependencies":{"left-pad":"^1.0.0"}}\n' > "$repo/package.json"
+          cat > "$repo/package-lock.json" <<'EOF'
+          {
+            "lockfileVersion": 3,
+            "packages": {
+              "": {"name": "demo", "version": "0.1.0"},
+              "node_modules/left-pad": {
+                "version": "1.0.0",
+                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
+                "integrity": "sha512-base-placeholder"
+              }
+            }
+          }
+          EOF
+          git -C "$repo" add package.json package-lock.json
           git -C "$repo" commit -q -m base
           base_sha="$(git -C "$repo" rev-parse HEAD)"
-          printf '{"dependencies":{"left-pad":"1.1.0"}}\n' > "$repo/package.json"
-          git -C "$repo" add package.json
+
+          # Non-dependency commit should finalize not_applicable in --plan-only without sudo.
+          printf 'hello\n' > "$repo/README.md"
+          git -C "$repo" add README.md
+          git -C "$repo" commit -q -m docs
+          docs_sha="$(git -C "$repo" rev-parse HEAD)"
+          printf '{"pull_request":{"number":11,"base":{"sha":"%s"},"head":{"sha":"%s"}}}\n' "$base_sha" "$docs_sha" > "$event"
+          : > "$gh_out"
+          env GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$event" GITHUB_OUTPUT="$gh_out" \
+            "$RUNNER_TEMP/limier" ci github --repo "$repo" --output-dir "$out-docs" --plan-only
+          grep -q '^needs-run=false$' "$gh_out"
+          grep -q '^status=not_applicable$' "$gh_out"
+          jq -e '.status == "not_applicable" and .operator_recommendation == "good_to_go"' "$out-docs/status.json"
+
+          # Lockfile-backed range bump commit should plan needs-run=true, then run under sudo with eBPF -> good_to_go.
+          printf '{"dependencies":{"left-pad":"^1.1.0"}}\n' > "$repo/package.json"
+          cat > "$repo/package-lock.json" <<'EOF'
+          {
+            "lockfileVersion": 3,
+            "packages": {
+              "": {"name": "demo", "version": "0.1.0"},
+              "node_modules/left-pad": {
+                "version": "1.1.0",
+                "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz",
+                "integrity": "sha512-head-placeholder"
+              }
+            }
+          }
+          EOF
+          git -C "$repo" add package.json package-lock.json
           git -C "$repo" commit -q -m "bump left-pad"
-          printf '{"pull_request":{"number":12,"user":{"login":"developer"},"base":{"sha":"%s"}}}\n' "$base_sha" > "$event"
-          sudo env GITHUB_EVENT_PATH="$event" "$RUNNER_TEMP/limier" ci github \
+          head_sha="$(git -C "$repo" rev-parse HEAD)"
+          printf '{"pull_request":{"number":12,"base":{"sha":"%s"},"head":{"sha":"%s"}}}\n' "$base_sha" "$head_sha" > "$event"
+          : > "$gh_out"
+          env GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$event" GITHUB_OUTPUT="$gh_out" \
+            "$RUNNER_TEMP/limier" ci github --repo "$repo" --output-dir "$out" --plan-only
+          grep -q '^needs-run=true$' "$gh_out"
+          grep -q "^resolved-base-sha=$base_sha$" "$gh_out"
+          grep -q "^resolved-head-sha=$head_sha$" "$gh_out"
+          ! grep -q '^status=' "$gh_out"
+
+          sudo env GITHUB_EVENT_NAME=pull_request GITHUB_EVENT_PATH="$event" "$RUNNER_TEMP/limier" ci github \
             --repo "$repo" \
+            --base-ref "$base_sha" \
+            --head-ref "$head_sha" \
             --output-dir "$out" \
-            --telemetry-mode required \
-            --dependency-files-changed true
+            --telemetry-mode required
           jq -e '
             .status == "ran" and
             .discovery_source == "git_diff" and
