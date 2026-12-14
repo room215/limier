@@ -27,6 +27,7 @@ type runOptions struct {
 	evidencePath     string
 	telemetryMode    string
 	failOn           string
+	denyMounts       bool
 }
 
 type exitError struct {
@@ -143,6 +144,7 @@ func executeRun(ctx context.Context, options runOptions) (report.Report, error) 
 		RulesPath:        strings.TrimSpace(resolved.rulesPath),
 		EvidencePath:     strings.TrimSpace(resolved.evidencePath),
 		TelemetryMode:    strings.TrimSpace(resolved.telemetryMode),
+		DenyMounts:       resolved.denyMounts,
 	})
 
 	if err := report.WriteAll(options.reportPath, options.summaryPath, result.Report); err != nil {

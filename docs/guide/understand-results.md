@@ -101,3 +101,15 @@ Common causes include:
 - scenario commands that fail before the review is complete
 
 In those cases, fix the environment or scenario first, then run the review again.
+
+## Detection Limits
+
+`good_to_go` means Limier saw no new risky behavior in this run. It does not prove that the package is safe. Know these limits before you trust the result:
+
+- **New hosts on known ports.** Limier compares external connections by step, protocol, and port, not by host. If the baseline install already uses HTTPS on port 443, a candidate that sends data to a new host on port 443 gives no finding. DNS lookups are also grouped together.
+- **Lockfile changes next to a manifest change.** When a pull request changes a dependency in a manifest, Limier does not separately review the paired lockfile. New transitive packages or changed `resolved` URLs in that lockfile are not reviewed. Single-package Dependabot pull requests are the best-covered path.
+- **Narrow hard blocks.** The default rules block only specific patterns: `curl`, `wget`, netcat, piping into a shell, cloud metadata endpoints, credential paths, and system persistence writes. Other new processes and connections give `needs_review`.
+- **Shallow exercise.** The default presets only install and load the package (for example `require(pkg)` for npm). Code that runs only on specific calls, dates, inputs, or after a delay is not exercised.
+- **Sandbox detection.** A package can see that it runs in a container, and Limier sets `LIMIER_*` environment variables in it. Malware that checks for this can hide its behavior.
+- **No secrets in the container.** Behavior that only starts when CI tokens or cloud credentials exist is not triggered.
+

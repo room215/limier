@@ -34,6 +34,9 @@ type Options struct {
 	RulesPath        string
 	EvidencePath     string
 	TelemetryMode    string
+	// DenyMounts rejects scenarios that declare host mounts. CI sets it because the
+	// scenario file can come from the pull request under review.
+	DenyMounts bool
 }
 
 type Result struct {
@@ -73,6 +76,15 @@ func Run(ctx context.Context, options Options) Result {
 	manifest, err := scenario.Load(normalized.ScenarioPath)
 	if err != nil {
 		return resultWithDiagnostic(runReport, classifyLoadDiagnostic("scenario", normalized.ScenarioPath, err))
+	}
+	if options.DenyMounts && len(manifest.Mounts) > 0 {
+		return resultWithDiagnostic(runReport, report.NewDiagnostic(
+			report.DiagnosticCategoryInput,
+			"scenario_mounts_denied",
+			fmt.Sprintf("scenario %q declares host mounts, which limier ci github does not allow", normalized.ScenarioPath),
+			"Remove mounts from the scenario, or run it with limier run on a trusted machine.",
+			normalized.ScenarioPath,
+		))
 	}
 
 	telemetryMode, err := resolveTelemetryMode(manifest.Telemetry.Mode, normalized.TelemetryMode)

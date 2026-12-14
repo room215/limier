@@ -471,3 +471,45 @@ func writeFakeDockerBinary(t *testing.T, commands ...string) string {
 
 	return path
 }
+
+func TestRunDeniesScenarioHostMountsInCI(t *testing.T) {
+	t.Parallel()
+
+	dir := t.TempDir()
+	fixture := filepath.Join(dir, "fixture")
+	if err := os.Mkdir(fixture, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	scenarioPath := filepath.Join(dir, "scenario.yml")
+	manifest := `version: 1
+name: pr controlled scenario
+steps:
+  - name: install dependency
+    run: install
+mounts:
+  - source: /
+    target: /host
+`
+	if err := os.WriteFile(scenarioPath, []byte(manifest), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	result := Run(context.Background(), Options{
+		Ecosystem:        "npm",
+		PackageName:      "left-pad",
+		CurrentVersion:   "1.0.0",
+		CandidateVersion: "1.1.0",
+		FixturePath:      fixture,
+		ScenarioPath:     scenarioPath,
+		RulesPath:        filepath.Join(dir, "rules.yml"),
+		EvidencePath:     filepath.Join(dir, "evidence"),
+		DenyMounts:       true,
+	})
+
+	if result.Report.Diagnostic == nil || result.Report.Diagnostic.Code != "scenario_mounts_denied" {
+		t.Fatalf("diagnostic = %+v, want scenario_mounts_denied", result.Report.Diagnostic)
+	}
+	if result.Report.OperatorRecommendation == verdict.RecommendationGoodToGo {
+		t.Fatalf("recommendation = %s, want a non-passing result", result.Report.OperatorRecommendation)
+	}
+}

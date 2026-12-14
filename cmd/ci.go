@@ -202,6 +202,7 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 		summaryPath:      paths.summaryPath,
 		evidencePath:     paths.evidencePath,
 		failOn:           options.failOn,
+		denyMounts:       true,
 	}
 
 	runReport, err := options.execute(ctx, runOpts)
@@ -328,6 +329,7 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 			summaryPath:      summaryPath,
 			evidencePath:     evidencePath,
 			failOn:           options.failOn,
+			denyMounts:       true,
 		}
 
 		runReport, err := options.execute(ctx, runOpts)

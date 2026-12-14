@@ -96,6 +96,8 @@ Each mount has:
 
 Relative `source` paths are resolved relative to the scenario file location.
 
+`limier ci github` rejects scenarios that declare `mounts`, because in CI the scenario file can come from the pull request under review. Use mounts only with `limier run` on a trusted machine.
+
 ### `telemetry.mode`
 
 Optional. Defaults to `required`.

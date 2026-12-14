@@ -52,11 +52,11 @@ For pull request dependency review, use the packaged action after checking out t
 
 ```yaml
 - uses: actions/checkout@v6
-  with:
-    fetch-depth: 0
 
 - uses: room215/limier-action@v1
 ```
+
+A shallow checkout is enough: the action fetches the pull request base commit when it needs it. Run the workflow on `pull_request` only, never on `pull_request_target`. See [Use In CI](./docs/guide/ci-and-deploy.md) for the trust rules and [Understand Results](./docs/guide/understand-results.md#detection-limits) for what Limier cannot detect.
 
 The action runs `limier ci github` — reading Dependabot metadata or parsing manifest/lockfile git diffs directly for manual, Renovate, and grouped Dependabot pull requests — publishes the build summary, and uploads `out/limier` as an artifact.
 

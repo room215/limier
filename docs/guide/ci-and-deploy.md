@@ -17,14 +17,36 @@ jobs:
   dependency-review:
     name: dependency-review
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
-        with:
-          fetch-depth: 0
 
       - name: Run Limier dependency review
         uses: room215/limier-action@v1
 ```
+
+- A shallow checkout is enough. The action fetches the pull request base commit when it needs it.
+- The action installs a pinned Limier release by default, so a new Limier release does not change your verdicts without a review. If you set `limier-version`, use a release tag, not `latest`.
+- `timeout-minutes` stops a package that hangs from holding the runner for hours.
+
+### Run In Advisory Mode First
+
+Start with a non-blocking pilot. Let the step report its result, but do not fail the job, and do not make the check required:
+
+```yaml
+      - name: Run Limier dependency review
+        uses: room215/limier-action@v1
+        continue-on-error: true
+```
+
+Do not use `fail-on: ""` for this. An empty value falls back to the default `block,rerun`.
+
+### Trust Boundaries
+
+- Use `pull_request` only. Never run Limier on `pull_request_target`: that trigger gives the run a write token and secrets, while Limier installs and runs untrusted package code.
+- Use GitHub-hosted runners. On a self-hosted runner, package code runs next to your runner, and the action can run Limier as root.
+- Limier reads `fixture`, `scenario`, and `rules` from the pull request checkout. A `suppress` rule wins over a hard block, so a pull request that changes the rules can hide a `block`. Keep project config under `.limier/` and protect it with `CODEOWNERS`. A change under `.limier/` gives at least `needs_review`, but the run still uses the changed config, so a hidden `block` shows as `needs_review`. Review every `needs_review` that touches `.limier/` by hand, or add `needs_review` to `fail-on`.
+- `limier ci github` rejects scenarios that declare host `mounts`, because the scenario file can come from the pull request.
 
 Use raw `limier run`, `limier ci github`, and `limier render` when you are building a custom integration or using a CI system where you own metadata extraction and publishing.
 
@@ -76,7 +98,7 @@ The command renders `build-summary.md`, `comment.md`, and `status.json` even whe
    - Uses `--base-ref` / `LIMIER_CI_BASE_REF` (defaulting to `pull_request.base.sha` from `GITHUB_EVENT_PATH`) and `--head-ref` / `LIMIER_CI_HEAD_REF` (defaulting to `HEAD`) against `--repo` / `LIMIER_CI_REPO` (default `.`).
    - Supports `npm` (`package.json`, `package-lock.json`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`), `pip` (`requirements*.txt`, `pyproject.toml`, `poetry.lock`, `uv.lock`, `Pipfile.lock`), and `cargo` (`Cargo.toml`, `Cargo.lock`).
    - Evaluates up to `--max-updates` (default `10`) comparable upgrades and aggregates verdicts by severity (`block > rerun > needs_review > good_to_go`).
-   - Fails safe to `needs_review` for added dependencies, non-registry/git/path specs, registry config or `.limier/` policy edits, unsupported ecosystems, or changes exceeding `--max-updates`. Fails closed to `rerun` if the base commit is missing from the local checkout history (use `fetch-depth: 0` or fetch the PR base SHA).
+   - Fails safe to `needs_review` for added dependencies, non-registry/git/path specs, registry config or `.limier/` policy edits, unsupported ecosystems, or changes exceeding `--max-updates`. Fails closed to `rerun` if the base commit is missing from the local checkout history. `room215/limier-action` fetches it for you; when you call `limier ci github` yourself, use `fetch-depth: 0` or fetch the PR base SHA first.
 
 `DEPENDABOT_METADATA_OUTCOME` should be the step outcome from `dependabot/fetch-metadata`. If metadata lookup fails on a Dependabot-authored pull request, `limier ci github` returns `rerun` so the failure is visible instead of silently passing.
 
