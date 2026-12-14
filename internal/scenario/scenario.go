@@ -122,6 +122,11 @@ func (m Manifest) Validate() error {
 		problems = append(problems, "workdir is required")
 	}
 
+	// The image is passed to docker run as an argument, so it must not look like a flag.
+	if strings.HasPrefix(strings.TrimSpace(m.Image), "-") {
+		problems = append(problems, "image must not start with '-'")
+	}
+
 	if len(m.Steps) == 0 {
 		problems = append(problems, "at least one step is required")
 	}

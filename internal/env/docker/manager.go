@@ -29,6 +29,12 @@ const (
 	defaultRemoveTimeout      = 15 * time.Second
 	defaultInspectTimeout     = 10 * time.Second
 	defaultCollectorStopGrace = 5 * time.Second
+	// Review containers run untrusted package code: cap processes and memory so a
+	// fork bomb or memory leak cannot take down the runner. The limits are per
+	// container, and baseline and candidate can run at the same time, so two
+	// containers must fit on a 7 GB GitHub-hosted runner.
+	containerPidsLimit   = "1024"
+	containerMemoryLimit = "3g"
 )
 
 type Mount struct {
@@ -189,6 +195,10 @@ func (m Manager) runContainer(ctx context.Context, name string, request RunReque
 		"--name", name,
 		"--workdir", request.Workdir,
 		"--volume", fmt.Sprintf("%s:%s", request.Workspace, request.Workdir),
+		"--security-opt", "no-new-privileges",
+		"--pids-limit", containerPidsLimit,
+		"--memory", containerMemoryLimit,
+		"--memory-swap", containerMemoryLimit,
 	}
 
 	envKeys := make([]string, 0, len(request.Env))

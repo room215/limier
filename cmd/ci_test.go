@@ -334,6 +334,9 @@ func TestRunGitHubCIDiscoversManualPRFromGitDiffViaEventPayload(t *testing.T) {
 	if called[0].ecosystem != "npm" || called[0].packageName != "left-pad" || called[0].currentVersion != "1.0.0" || called[0].candidateVersion != "1.1.0" {
 		t.Fatalf("called[0] = %#v, want npm left-pad 1.0.0 -> 1.1.0", called[0])
 	}
+	if !called[0].denyMounts {
+		t.Fatal("called[0].denyMounts = false, want true: CI scenarios can come from the pull request")
+	}
 
 	status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
 	if status.Status != "ran" || status.OperatorRecommendation != "good_to_go" || status.DiscoverySource != "git_diff" || status.PRNumber != 42 {
@@ -383,6 +386,11 @@ func TestRunGitHubCIGroupedDependabotFallsBackToGitDiffAndAggregatesSeverity(t *
 
 	if len(called) != 2 {
 		t.Fatalf("runFn calls = %d, want 2 (both packages evaluated)", len(called))
+	}
+	for _, opts := range called {
+		if !opts.denyMounts {
+			t.Fatalf("grouped run for %s has denyMounts = false, want true", opts.packageName)
+		}
 	}
 
 	status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
