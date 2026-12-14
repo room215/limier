@@ -66,6 +66,7 @@ func extractNPMChanges(changes []FileChange) Result {
 			"pnpm",
 			"bundledDependencies",
 			"bundleDependencies",
+			"dependenciesMeta",
 			"packageManager",
 			"workspaces",
 		} {
@@ -1128,10 +1129,11 @@ func parseYarnBerryBlock(block yarnBlock) lockEntry {
 	}
 
 	// Allow Yarn Berry's built-in compat patches (e.g., typescript, fsevents, resolve) per B6:
-	// patch:<urlEncodedPkg>@npm%3A<ver>#optional!builtin<compat/...> (or #builtin<compat/...>)
+	// Yarn 4: patch:<urlEncodedPkg>@npm%3A<ver>#optional!builtin<compat/...> (or #builtin<compat/...>)
+	// Yarn 3: patch:<urlEncodedPkg>@npm%3A<ver>#~builtin<compat/...>
 	if strings.HasPrefix(descriptor, "patch:") {
-		if isAllowedYarnBuiltinCompatPatch(descriptor, pkgName, exactVer) {
-			le.Source = pkgName + "@npm:" + exactVer
+		if builtinID, ok := parseAllowedYarnBuiltinCompatPatch(descriptor, pkgName, exactVer); ok {
+			le.Source = pkgName + "@npm:" + exactVer + "#builtin<compat/" + builtinID + ">"
 			le.Registry = true
 			return le
 		}
@@ -1143,24 +1145,24 @@ func parseYarnBerryBlock(block yarnBlock) lockEntry {
 	return le
 }
 
-func isAllowedYarnBuiltinCompatPatch(descriptor string, pkgName string, exactVer string) bool {
+func parseAllowedYarnBuiltinCompatPatch(descriptor string, pkgName string, exactVer string) (string, bool) {
 	body := strings.TrimPrefix(descriptor, "patch:")
 	hashIdx := strings.IndexByte(body, '#')
 	if hashIdx <= 0 {
-		return false
+		return "", false
 	}
 	encodedInner := body[:hashIdx]
 	patchSpec := body[hashIdx+1:]
 	// Reject chained patches (multiple '#').
 	if strings.Contains(patchSpec, "#") {
-		return false
+		return "", false
 	}
 	inner, err := url.PathUnescape(encodedInner)
 	if err != nil {
-		return false
+		return "", false
 	}
 	if inner != pkgName+"@npm:"+exactVer {
-		return false
+		return "", false
 	}
 	// Strip optional Yarn ::version=...&hash=...&locator=... suffix before checking builtin prefix.
 	patchPath := patchSpec
@@ -1171,20 +1173,22 @@ func isAllowedYarnBuiltinCompatPatch(descriptor string, pkgName string, exactVer
 	switch {
 	case strings.HasPrefix(patchPath, "optional!builtin<compat/") && strings.HasSuffix(patchPath, ">"):
 		builtinName = strings.TrimSuffix(strings.TrimPrefix(patchPath, "optional!builtin<compat/"), ">")
+	case strings.HasPrefix(patchPath, "~builtin<compat/") && strings.HasSuffix(patchPath, ">"):
+		builtinName = strings.TrimSuffix(strings.TrimPrefix(patchPath, "~builtin<compat/"), ">")
 	case strings.HasPrefix(patchPath, "builtin<compat/") && strings.HasSuffix(patchPath, ">"):
 		builtinName = strings.TrimSuffix(strings.TrimPrefix(patchPath, "builtin<compat/"), ">")
 	default:
-		return false
+		return "", false
 	}
 	if builtinName == "" || strings.Contains(builtinName, "..") {
-		return false
+		return "", false
 	}
 	for _, r := range builtinName {
 		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '.' || r == '_' || r == '-' || r == '/') {
-			return false
+			return "", false
 		}
 	}
-	return true
+	return builtinName, true
 }
 
 func unionMapKeys(a map[string]string, b map[string]string) []string {

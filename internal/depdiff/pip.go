@@ -15,6 +15,7 @@ var pep508ReqPattern = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^]]+
 
 type pipDepSpec struct {
 	name        string
+	extras      string // normalized sorted comma-separated extras, e.g. "socks,security"
 	rawSpec     string
 	marker      string
 	hashes      string // sorted comma-joined --hash=... values
@@ -214,6 +215,15 @@ func diffPIPManifestPackage(result *Result, filePath string, canonKey string, ba
 			Package:   displayName,
 			File:      filePath,
 			Message:   fmt.Sprintf("pip dependency %s changed environment marker (%q -> %q) in %s", displayName, b.marker, h.marker, filePath),
+		})
+		return
+	}
+	if b.extras != h.extras {
+		result.Issues = append(result.Issues, Issue{
+			Ecosystem: "pip",
+			Package:   displayName,
+			File:      filePath,
+			Message:   fmt.Sprintf("pip dependency %s changed extras ([%s] -> [%s]) in %s", displayName, b.extras, h.extras, filePath),
 		})
 		return
 	}
@@ -464,15 +474,34 @@ func parsePEP508Requirement(raw string) (pipDepSpec, bool) {
 	}
 
 	name := strings.TrimSpace(matches[1])
+	extras := normalizePEP508Extras(matches[2])
 	rest := strings.TrimSpace(matches[3])
 	ver, exact := normalizeExactPIPManifestPin(rest)
 	return pipDepSpec{
 		name:     name,
+		extras:   extras,
 		rawSpec:  rest,
 		marker:   marker,
 		version:  ver,
 		hasExact: exact,
 	}, true
+}
+
+func normalizePEP508Extras(rawBracket string) string {
+	trimmed := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(strings.TrimSpace(rawBracket), "["), "]"))
+	if trimmed == "" {
+		return ""
+	}
+	parts := strings.Split(trimmed, ",")
+	cleaned := make([]string, 0, len(parts))
+	for _, p := range parts {
+		n := normalizePEP503Name(p)
+		if n != "" {
+			cleaned = append(cleaned, n)
+		}
+	}
+	sort.Strings(cleaned)
+	return strings.Join(cleaned, ",")
 }
 
 func parsePyprojectTOML(data []byte) (map[string][]pipDepSpec, map[string]any, error) {
@@ -716,6 +745,12 @@ func parsePipfileTOML(data []byte) (map[string][]pipDepSpec, map[string]any, err
 						rawSpec:  trimmed,
 						version:  ver,
 						hasExact: exact,
+					})
+				} else {
+					// Pipenv treats a table entry without version (e.g. {extras = ["x"]}) as "*".
+					deps[key] = append(deps[key], pipDepSpec{
+						name:    name,
+						rawSpec: "*",
 					})
 				}
 			}

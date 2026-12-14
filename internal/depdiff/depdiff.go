@@ -265,10 +265,13 @@ func classifyFilePath(filePath string) classifiedFile {
 		return classifiedFile{ecosystem: "cargo", role: roleUnsupported, kind: "registry_config"}
 	}
 	switch base {
-	case ".npmrc", ".yarnrc", ".yarnrc.yml", "pnpm-workspace.yaml", ".pnpmfile.cjs", "pnpmfile.js", ".pnp.cjs", ".pnp.loader.mjs", ".pnp.js":
+	case ".npmrc", ".yarnrc", ".yarnrc.yml", "pnpm-workspace.yaml", ".pnpmfile.cjs", "pnpmfile.js":
 		return classifiedFile{ecosystem: "npm", role: roleUnsupported, kind: "registry_config"}
 	case "pip.conf", "pip.ini", "setup.py", "setup.cfg", "uv.toml", "poetry.toml":
 		return classifiedFile{ecosystem: "pip", role: roleUnsupported, kind: "registry_config"}
+	}
+	if strings.HasPrefix(base, ".pnp.") {
+		return classifiedFile{ecosystem: "npm", role: roleUnsupported, kind: "pnp_vendored"}
 	}
 
 	if constraintsNamePattern.MatchString(base) || ((strings.HasSuffix(lowerBase, ".txt") || strings.HasSuffix(lowerBase, ".in")) && hasDirSegment(segments, "constraints")) {
@@ -314,6 +317,8 @@ func classifyFilePath(filePath string) classifiedFile {
 		"pubspec.yaml", "pubspec.lock",
 		"mix.exs", "mix.lock",
 		"bun.lock", "bun.lockb",
+		"deno.lock",
+		"pdm.lock", "pylock.toml",
 		"flake.lock":
 		return classifiedFile{role: roleUnsupported, kind: base}
 	}
@@ -416,7 +421,7 @@ func gitResolveMergeBase(ctx context.Context, absRepoDir string, baseSHA string,
 }
 
 func gitDiffRaw(ctx context.Context, absRepoDir string, baseSHA string, headSHA string) ([]gitRawDiffEntry, error) {
-	cmd := gitCommand(ctx, absRepoDir, "diff", "--raw", "-z", "--no-renames", "--no-ext-diff", "--no-textconv", baseSHA, headSHA, "--")
+	cmd := gitCommand(ctx, absRepoDir, "diff", "--raw", "-z", "--no-abbrev", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", baseSHA, headSHA, "--")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr

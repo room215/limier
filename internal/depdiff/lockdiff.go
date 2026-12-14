@@ -245,12 +245,19 @@ func diffParsedLock(ecosystem string, lock parsedLock) Result {
 
 		// 3. Check for same-version source or integrity tampering (C1), including conflicting
 		// source/integrity values for the same version across multiple locations in head.
+		// Yarn Berry builtin compat patches (Source containing "#builtin<compat/") legitimately
+		// coexist alongside the plain npm: block for the same version with a distinct checksum,
+		// so group head fingerprints by (version, builtinSlot).
 		tamperedVersions := map[string]struct{}{}
+		type headSlotKey struct {
+			version     string
+			builtinSlot string
+		}
 		type sourceFingerprint struct {
 			source    string
 			integrity string
 		}
-		headVerFingerprint := map[string]sourceFingerprint{}
+		headVerFingerprint := map[headSlotKey]sourceFingerprint{}
 		for _, h := range headReg {
 			if _, sameVerInBase := baseRegVersionsAll[h.Version]; sameVerInBase {
 				tamperedVersions[h.Version] = struct{}{}
@@ -262,11 +269,16 @@ func diffParsedLock(ecosystem string, lock parsedLock) Result {
 				})
 				continue
 			}
+			builtinSlot := ""
+			if idx := strings.Index(h.Source, "#builtin<compat/"); idx >= 0 {
+				builtinSlot = h.Source[idx:]
+			}
+			slot := headSlotKey{version: h.Version, builtinSlot: builtinSlot}
 			fp := sourceFingerprint{source: h.Source, integrity: h.Integrity}
 			if lock.ignoreIntegrity {
 				fp.integrity = ""
 			}
-			if prev, exists := headVerFingerprint[h.Version]; exists && prev != fp {
+			if prev, exists := headVerFingerprint[slot]; exists && prev != fp {
 				tamperedVersions[h.Version] = struct{}{}
 				result.Issues = append(result.Issues, Issue{
 					Ecosystem: ecosystem,
@@ -275,7 +287,7 @@ func diffParsedLock(ecosystem string, lock parsedLock) Result {
 					Message:   fmt.Sprintf("%s package %s@%s in %s has conflicting source or integrity values", ecosystem, displayName, h.Version, lock.file),
 				})
 			} else {
-				headVerFingerprint[h.Version] = fp
+				headVerFingerprint[slot] = fp
 			}
 		}
 

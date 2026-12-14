@@ -196,6 +196,9 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 	}
 
 	if options.planOnly {
+		// Clean stale output files before emitting needs-run=true so a crash in telemetry
+		// setup or the privileged run step cannot publish stale build-summary/comment/pr.txt.
+		cleanupAllCIOutputs(paths)
 		// Do not write status or policy-exit-code when needs-run=true so a crash in the
 		// privileged run step cannot silently fall back to plan outputs.
 		if err := writeGitHubPlanOutputs(plan, options.getEnv); err != nil {
@@ -211,6 +214,20 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 	}
 
 	return runMultiUpgradeCI(ctx, options, paths, prNumber, plan)
+}
+
+func cleanupAllCIOutputs(paths ciPaths) {
+	cleanupStaleCIOutputs(paths, true)
+	for _, p := range []string{
+		paths.summaryPath,
+		paths.buildSummaryPath,
+		paths.commentPath,
+		paths.statusPath,
+		paths.prPath,
+	} {
+		_ = os.Remove(p)
+	}
+	_ = os.RemoveAll(paths.evidencePath)
 }
 
 func cleanupStaleCIOutputs(paths ciPaths, removeTopReport bool) {
@@ -647,7 +664,7 @@ func resolveGitDiffPlan(ctx context.Context, repoDir string, baseRef string, hea
 	diffResult, err := depdiff.ExtractGit(ctx, repoDir, baseRef, headRef)
 	if err != nil {
 		msg := fmt.Sprintf("Failed to inspect dependency changes in git diff (%s..%s): %v. Ensure both base and head commits are present in the checkout (for example fetch-depth: 0).", baseRef, headRef, err)
-		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, nil
+		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, errors.New(msg)
 	}
 
 	plan := dependencyPlan{

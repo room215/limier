@@ -420,7 +420,8 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 		}
 		assertUpgrade(t, resClassic.Upgrades[0], "npm", "@scope/pkg", "1.0.0", "1.1.0")
 
-		// Yarn Berry builtin compat patch allowed; user patch rejected.
+		// Yarn Berry 4 real dual-block layout (plain npm: + optional!builtin<compat/typescript>)
+		// and Yarn 3 (~builtin<compat/typescript>) must both upgrade cleanly with 0 issues (B6).
 		resBerryOK := ExtractChanges([]FileChange{{
 			Path:   "yarn.lock",
 			Status: "M",
@@ -428,25 +429,46 @@ func TestExtractChangesNPMHardening(t *testing.T) {
   version: 8
   cacheKey: 10c0
 
+"typescript@npm:5.3.3":
+  version: 5.3.3
+  resolution: "typescript@npm:5.3.3"
+  checksum: 10c0/plain-old
+
 "typescript@npm:^5.3.0":
   version: 5.3.3
   resolution: "typescript@patch:typescript@npm%3A5.3.3#optional!builtin<compat/typescript>::version=5.3.3&hash=aaa"
-  checksum: 10c0/old
+  checksum: 10c0/patch-old
+
+"resolve@npm:^1.22.0":
+  version: 1.22.4
+  resolution: "resolve@patch:resolve@npm%3A1.22.4#~builtin<compat/resolve>"
+  checksum: 10c0/y3-old
 `),
 			HeadContent: []byte(`__metadata:
   version: 8
   cacheKey: 10c0
 
+"typescript@npm:5.4.5":
+  version: 5.4.5
+  resolution: "typescript@npm:5.4.5"
+  checksum: 10c0/plain-new
+
 "typescript@npm:^5.4.0":
   version: 5.4.5
   resolution: "typescript@patch:typescript@npm%3A5.4.5#optional!builtin<compat/typescript>::version=5.4.5&hash=bbb"
-  checksum: 10c0/new
+  checksum: 10c0/patch-new
+
+"resolve@npm:^1.22.0":
+  version: 1.22.8
+  resolution: "resolve@patch:resolve@npm%3A1.22.8#~builtin<compat/resolve>"
+  checksum: 10c0/y3-new
 `),
 		}})
-		if len(resBerryOK.Issues) != 0 || len(resBerryOK.Upgrades) != 1 {
-			t.Fatalf("resBerryOK = %#v, want 1 typescript upgrade and 0 issues", resBerryOK)
+		if len(resBerryOK.Issues) != 0 || len(resBerryOK.Upgrades) != 2 {
+			t.Fatalf("resBerryOK = %#v, want 2 upgrades (resolve + typescript) and 0 issues", resBerryOK)
 		}
-		assertUpgrade(t, resBerryOK.Upgrades[0], "npm", "typescript", "5.3.3", "5.4.5")
+		assertUpgrade(t, resBerryOK.Upgrades[0], "npm", "resolve", "1.22.4", "1.22.8")
+		assertUpgrade(t, resBerryOK.Upgrades[1], "npm", "typescript", "5.3.3", "5.4.5")
 
 		resBerryUserPatch := ExtractChanges([]FileChange{{
 			Path:   "yarn.lock",
@@ -556,10 +578,12 @@ packages:
 			HeadContent: []byte(`{
   "packageManager": "pnpm@9.1.0",
   "overrides": {"lodash": "4.17.21"},
+  "dependenciesMeta": {"left-pad@1.1.0": {"unplugged": true}},
   "dependencies": {"left-pad": "1.1.0"}
 }`),
 		}})
 		assertIssueContains(t, res.Issues, `"overrides"`)
+		assertIssueContains(t, res.Issues, `"dependenciesMeta"`)
 		assertIssueContains(t, res.Issues, `"packageManager"`)
 
 		// Workspace version bump with same target allowed; changing target flagged.
@@ -691,6 +715,15 @@ urllib3==2.2.1 ; python_version >= "3.10"
 			HeadContent: []byte("six==1.16.0 --hash=sha256:bbb\n"),
 		}})
 		assertIssueContains(t, resHash.Issues, "changed --hash values")
+
+		// Changing extras (e.g. requests -> requests[socks]) is flagged.
+		resExtras := ExtractChanges([]FileChange{{
+			Path:        "requirements.txt",
+			Status:      "M",
+			BaseContent: []byte("requests==2.32.0\n"),
+			HeadContent: []byte("requests[socks]==2.32.0\n"),
+		}})
+		assertIssueContains(t, resExtras.Issues, "changed extras")
 
 		// Added -r / --no-binary / --config-settings line is flagged via allowlist (H3 + Medium).
 		resOpt := ExtractChanges([]FileChange{{
@@ -851,6 +884,15 @@ six = "==1.17.0"
 			},
 		})
 		assertIssueContains(t, resPipfile.Issues, "Pipfile [[source]] changed")
+
+		// Pipfile entry with missing version (Pipenv treats as "*") must never be dropped.
+		resPipfileNoVer := ExtractChanges([]FileChange{{
+			Path:        "Pipfile",
+			Status:      "M",
+			BaseContent: []byte("[packages]\nsix = \"==1.16.0\"\n"),
+			HeadContent: []byte("[packages]\nsix = \"==1.16.0\"\nevilpkg = {extras = [\"x\"]}\n"),
+		}})
+		assertIssueContains(t, resPipfileNoVer.Issues, "added pip dependency evilpkg")
 	})
 }
 
@@ -975,18 +1017,22 @@ func TestExtractChangesSubmodulesSymlinksVendoringAndUnsupported(t *testing.T) {
 		{Path: "node_modules/evil/index.js", Status: "A"},
 		{Path: ".yarn/cache/evil.zip", Status: "A"},
 		{Path: ".pnp.cjs", Status: "M"},
+		{Path: ".pnp.data.json", Status: "M"},
 		{Path: "dist/evil.tgz", Status: "A"},
 		{Path: ".npmrc", Status: "M"},
 		{Path: "pnpm-workspace.yaml", Status: "M"},
 		{Path: "constraints.txt", Status: "M"},
 		{Path: "setup.py", Status: "M"},
+		{Path: "pdm.lock", Status: "M"},
+		{Path: "pylock.toml", Status: "M"},
+		{Path: "deno.lock", Status: "M"},
 	})
 
 	if len(res.Upgrades) != 0 {
 		t.Fatalf("upgrades = %#v, want none", res.Upgrades)
 	}
-	if len(res.Issues) != 12 {
-		t.Fatalf("issues (%d) = %#v, want 12", len(res.Issues), res.Issues)
+	if len(res.Issues) != 16 {
+		t.Fatalf("issues (%d) = %#v, want 16", len(res.Issues), res.Issues)
 	}
 	assertIssueContains(t, res.Issues, "git submodule changed: libs/sub")
 	assertIssueContains(t, res.Issues, "symlink dependency or config file changed: package.json")

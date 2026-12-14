@@ -216,6 +216,14 @@ func TestRunGitHubCIPlanOnlyContract(t *testing.T) {
 
 		ranDocker := false
 		outputDir := filepath.Join(t.TempDir(), "limier")
+		// Plant stale artifacts to verify --plan-only cleans them before returning needs-run=true.
+		writeCITestFile(t, filepath.Join(outputDir, "build-summary.md"), "stale\n")
+		writeCITestFile(t, filepath.Join(outputDir, "comment.md"), "stale\n")
+		writeCITestFile(t, filepath.Join(outputDir, "pr.txt"), "999\n")
+		writeCITestFile(t, filepath.Join(outputDir, "report.json"), "{}\n")
+		writeCITestFile(t, filepath.Join(outputDir, "status.json"), "{}\n")
+		writeCITestFile(t, filepath.Join(outputDir, "updates", "01-stale", "report.json"), "{}\n")
+
 		err := runGitHubCI(t.Context(), githubCIOptions{
 			outputDir: outputDir,
 			failOn:    "block,rerun",
@@ -236,6 +244,11 @@ func TestRunGitHubCIPlanOnlyContract(t *testing.T) {
 		}
 		if ranDocker {
 			t.Fatal("planOnly unexpectedly called runFn")
+		}
+		for _, stale := range []string{"build-summary.md", "comment.md", "pr.txt", "report.json", "status.json", "updates"} {
+			if _, err := os.Stat(filepath.Join(outputDir, stale)); !os.IsNotExist(err) {
+				t.Fatalf("stale %s still exists after --plan-only needs-run=true (err=%v)", stale, err)
+			}
 		}
 		outText := readFileText(t, ghOut)
 		for _, want := range []string{
@@ -479,6 +492,30 @@ func TestRunGitHubCIGroupedAggregationCleanupAndRemovalsPolicy(t *testing.T) {
 		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
 		if status.OperatorRecommendation != "needs_review" || len(status.Issues) == 0 {
 			t.Fatalf("status = %#v, want needs_review with max-updates overflow issue", status)
+		}
+	})
+
+	t.Run("failed git diff always fails closed with exit code 2 even when rerun omitted from fail-on", func(t *testing.T) {
+		t.Parallel()
+
+		repo, _, headSHA := initTestGitRepo(t, map[string]string{
+			"package.json": `{"dependencies":{"left-pad":"1.0.0"}}` + "\n",
+		}, map[string]string{
+			"package.json": `{"dependencies":{"left-pad":"1.1.0"}}` + "\n",
+		})
+		outputDir := filepath.Join(t.TempDir(), "limier")
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block",
+			repoDir:   repo,
+			baseRef:   "0000000000000000000000000000000000000000",
+			headRef:   headSHA,
+			getenv:    emptyCIEnv,
+		})
+		requireExitCode(t, err, 2)
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.Status != "rerun" || status.PolicyExitCode != 2 {
+			t.Fatalf("status = %#v, want rerun with exit 2", status)
 		}
 	})
 }
