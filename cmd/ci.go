@@ -21,25 +21,23 @@ import (
 const defaultMaxCIUpdates = 10
 
 type githubCIOptions struct {
-	outputDir              string
-	failOn                 string
-	ecosystem              string
-	packageName            string
-	currentVersion         string
-	candidateVersion       string
-	fixturePath            string
-	scenarioPath           string
-	rulesPath              string
-	telemetryMode          string
-	metadataOutcome        string
-	dependencyFilesChanged string
-	repoDir                string
-	baseRef                string
-	headRef                string
-	maxUpdates             int
-	prAuthor               string
-	getenv                 func(string) string
-	runFn                  func(context.Context, runOptions) (report.Report, error)
+	outputDir        string
+	failOn           string
+	ecosystem        string
+	packageName      string
+	currentVersion   string
+	candidateVersion string
+	fixturePath      string
+	scenarioPath     string
+	rulesPath        string
+	telemetryMode    string
+	repoDir          string
+	baseRef          string
+	headRef          string
+	maxUpdates       int
+	planOnly         bool
+	getenv           func(string) string
+	runFn            func(context.Context, runOptions) (report.Report, error)
 }
 
 type dependencyUpgrade struct {
@@ -54,7 +52,10 @@ type dependencyPlan struct {
 	Upgrades []dependencyUpgrade
 	Issues   []string
 	Removals []depdiff.Removal
+	Warnings []string
 	Source   string
+	BaseSHA  string
+	HeadSHA  string
 }
 
 type ciUpdateStatus struct {
@@ -84,6 +85,7 @@ type ciStatus struct {
 	CandidateVersion       string           `json:"candidate_version,omitempty"`
 	Updates                []ciUpdateStatus `json:"updates,omitempty"`
 	Issues                 []string         `json:"issues,omitempty"`
+	Warnings               []string         `json:"warnings,omitempty"`
 	ReportPath             string           `json:"report_path,omitempty"`
 	SummaryPath            string           `json:"summary_path,omitempty"`
 	BuildSummaryPath       string           `json:"build_summary_path,omitempty"`
@@ -121,19 +123,19 @@ func newGitHubCICommand() *cobra.Command {
 
 	cmd.Flags().StringVar(&options.outputDir, "output-dir", options.outputDir, "Directory for CI outputs")
 	cmd.Flags().StringVar(&options.failOn, "fail-on", options.failOn, "Comma-separated recommendations that should fail this command")
-	cmd.Flags().StringVar(&options.ecosystem, "ecosystem", "", "Dependency ecosystem override")
-	cmd.Flags().StringVar(&options.packageName, "package", "", "Dependency package override")
-	cmd.Flags().StringVar(&options.currentVersion, "current", "", "Baseline dependency version override")
-	cmd.Flags().StringVar(&options.candidateVersion, "candidate", "", "Candidate dependency version override")
+	cmd.Flags().StringVar(&options.ecosystem, "ecosystem", "", "Dependency ecosystem override (non-PR manual runs only)")
+	cmd.Flags().StringVar(&options.packageName, "package", "", "Dependency package override (non-PR manual runs only)")
+	cmd.Flags().StringVar(&options.currentVersion, "current", "", "Baseline dependency version override (non-PR manual runs only)")
+	cmd.Flags().StringVar(&options.candidateVersion, "candidate", "", "Candidate dependency version override (non-PR manual runs only)")
 	cmd.Flags().StringVar(&options.fixturePath, "fixture", "", "Path or preset for the sample application fixture")
 	cmd.Flags().StringVar(&options.scenarioPath, "scenario", "", "Path or preset for the scenario manifest")
 	cmd.Flags().StringVar(&options.rulesPath, "rules", "", "Path or preset for the rules file")
 	cmd.Flags().StringVar(&options.telemetryMode, "telemetry-mode", "", "Telemetry mode override: required or off")
-	cmd.Flags().StringVar(&options.dependencyFilesChanged, "dependency-files-changed", "", "Whether dependency-relevant files changed: true, false, or unknown")
 	cmd.Flags().StringVar(&options.repoDir, "repo", "", "Path to the Git repository for manifest/lockfile diff inspection (defaults to LIMIER_CI_REPO or \".\")")
-	cmd.Flags().StringVar(&options.baseRef, "base-ref", "", "Base Git ref or SHA for manifest/lockfile diff inspection (defaults to pull_request.base.sha)")
-	cmd.Flags().StringVar(&options.headRef, "head-ref", "", "Head Git ref or SHA for manifest/lockfile diff inspection (defaults to HEAD)")
+	cmd.Flags().StringVar(&options.baseRef, "base-ref", "", "Base Git ref or SHA for manifest/lockfile diff inspection (defaults to LIMIER_CI_BASE_REF or pull_request.base.sha)")
+	cmd.Flags().StringVar(&options.headRef, "head-ref", "", "Head Git ref or SHA for manifest/lockfile diff inspection (defaults to LIMIER_CI_HEAD_REF or pull_request.head.sha)")
 	cmd.Flags().IntVar(&options.maxUpdates, "max-updates", options.maxUpdates, "Maximum number of dependency upgrades to evaluate in a grouped PR")
+	cmd.Flags().BoolVar(&options.planOnly, "plan-only", false, "Inspect the diff without running Docker; finalize skip outcomes immediately and emit needs-run=true when behavioral review is required")
 
 	return cmd
 }
@@ -149,11 +151,12 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 
 	event := readGitHubPullRequestEvent(options.getEnv)
 	prNumber := pullRequestNumberFromEvent(event)
-	prAuthor := firstNonEmpty(options.prAuthor, event.PullRequest.User.Login)
-	plan, status, ok, err := resolveDependencyPlan(ctx, options, event, prNumber, prAuthor)
+
+	plan, status, ok, err := resolveDependencyPlan(ctx, options, event, prNumber)
 	if err != nil {
+		cleanupStaleCIOutputs(paths, true)
 		status.PolicyExitCode = 2
-		finishErr := finishCIStatus(status, paths, options.getEnv, true)
+		finishErr := finishCIStatus(status, paths, options.getEnv, true, options.planOnly)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -163,15 +166,17 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 		}
 	}
 	if !ok {
-		return finishSkippedCIStatus(status, paths, options.failOn, options.getEnv)
+		cleanupStaleCIOutputs(paths, true)
+		return finishSkippedCIStatus(status, paths, options.failOn, options.getEnv, options.planOnly)
 	}
 
 	if err := validateFailOn(options.failOn); err != nil {
+		cleanupStaleCIOutputs(paths, true)
 		var firstUpgrade dependencyUpgrade
 		if len(plan.Upgrades) > 0 {
 			firstUpgrade = plan.Upgrades[0]
 		}
-		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, firstUpgrade), paths, options.getEnv, true)
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, firstUpgrade), paths, options.getEnv, true, options.planOnly)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -181,14 +186,58 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 		}
 	}
 
+	if hasCustomFixtureOrScenario(options) && distinctEcosystemCount(plan.Upgrades) > 1 {
+		cleanupStaleCIOutputs(paths, true)
+		msg := "Custom --fixture or --scenario cannot be applied across multiple ecosystems in a grouped dependency PR; review manually or run per ecosystem."
+		st := skippedStatus("needs_review", verdict.RecommendationNeedsReview, msg, prNumber)
+		st.DiscoverySource = plan.Source
+		st.Warnings = plan.Warnings
+		return finishSkippedCIStatus(st, paths, options.failOn, options.getEnv, options.planOnly)
+	}
+
+	if options.planOnly {
+		// Clean stale output files before emitting needs-run=true so a crash in telemetry
+		// setup or the privileged run step cannot publish stale build-summary/comment/pr.txt.
+		cleanupAllCIOutputs(paths)
+		// Do not write status or policy-exit-code when needs-run=true so a crash in the
+		// privileged run step cannot silently fall back to plan outputs.
+		if err := writeGitHubPlanOutputs(plan, options.getEnv); err != nil {
+			return &exitError{code: 2, err: err}
+		}
+		return nil
+	}
+
+	cleanupStaleCIOutputs(paths, len(plan.Upgrades) > 1)
+
 	if len(plan.Upgrades) == 1 && len(plan.Issues) == 0 {
-		return runSingleUpgradeCI(ctx, options, paths, prNumber, plan.Source, plan.Upgrades[0])
+		return runSingleUpgradeCI(ctx, options, paths, prNumber, plan, plan.Upgrades[0])
 	}
 
 	return runMultiUpgradeCI(ctx, options, paths, prNumber, plan)
 }
 
-func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPaths, prNumber int, source string, upgrade dependencyUpgrade) error {
+func cleanupAllCIOutputs(paths ciPaths) {
+	cleanupStaleCIOutputs(paths, true)
+	for _, p := range []string{
+		paths.summaryPath,
+		paths.buildSummaryPath,
+		paths.commentPath,
+		paths.statusPath,
+		paths.prPath,
+	} {
+		_ = os.Remove(p)
+	}
+	_ = os.RemoveAll(paths.evidencePath)
+}
+
+func cleanupStaleCIOutputs(paths ciPaths, removeTopReport bool) {
+	_ = os.RemoveAll(filepath.Join(paths.outputDir, "updates"))
+	if removeTopReport {
+		_ = os.Remove(paths.reportPath)
+	}
+}
+
+func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPaths, prNumber int, plan dependencyPlan, upgrade dependencyUpgrade) error {
 	runOpts := runOptions{
 		ecosystem:        upgrade.Ecosystem,
 		packageName:      upgrade.Package,
@@ -207,7 +256,7 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 
 	runReport, err := options.execute(ctx, runOpts)
 	if err != nil {
-		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths, options.getEnv, true)
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths, options.getEnv, true, false)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -217,8 +266,8 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 		}
 	}
 
-	if err := writeRenderedCIOutputs(runReport, paths); err != nil {
-		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths, options.getEnv, true)
+	if err := writeRenderedCIOutputs(runReport, plan.Warnings, paths); err != nil {
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths, options.getEnv, true, false)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -235,11 +284,12 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 			OperatorRecommendation: string(runReport.OperatorRecommendation),
 			Message:                err.Error(),
 			PRNumber:               prNumber,
-			DiscoverySource:        source,
+			DiscoverySource:        plan.Source,
 			Ecosystem:              upgrade.Ecosystem,
 			Package:                upgrade.Package,
 			CurrentVersion:         upgrade.CurrentVersion,
 			CandidateVersion:       upgrade.CandidateVersion,
+			Warnings:               plan.Warnings,
 			ReportPath:             paths.reportPath,
 			SummaryPath:            paths.summaryPath,
 			BuildSummaryPath:       paths.buildSummaryPath,
@@ -247,7 +297,7 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 			StatusPath:             paths.statusPath,
 			PolicyExitCode:         2,
 		}
-		finishErr := finishCIStatus(status, paths, options.getEnv, false)
+		finishErr := finishCIStatus(status, paths, options.getEnv, false, false)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -261,11 +311,12 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 		Status:                 "ran",
 		OperatorRecommendation: string(runReport.OperatorRecommendation),
 		PRNumber:               prNumber,
-		DiscoverySource:        source,
+		DiscoverySource:        plan.Source,
 		Ecosystem:              upgrade.Ecosystem,
 		Package:                upgrade.Package,
 		CurrentVersion:         upgrade.CurrentVersion,
 		CandidateVersion:       upgrade.CandidateVersion,
+		Warnings:               plan.Warnings,
 		ReportPath:             paths.reportPath,
 		SummaryPath:            paths.summaryPath,
 		BuildSummaryPath:       paths.buildSummaryPath,
@@ -273,7 +324,7 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 		StatusPath:             paths.statusPath,
 		PolicyExitCode:         exitCode,
 	}
-	if err := finishCIStatus(status, paths, options.getEnv, false); err != nil {
+	if err := finishCIStatus(status, paths, options.getEnv, false, false); err != nil {
 		return err
 	}
 
@@ -290,17 +341,6 @@ type evaluatedUpgrade struct {
 }
 
 func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPaths, prNumber int, plan dependencyPlan) error {
-	if hasCustomFixtureOrScenario(options) && distinctEcosystemCount(plan.Upgrades) > 1 {
-		msg := "Custom --fixture or --scenario cannot be applied across multiple ecosystems in a grouped dependency PR; review manually or run per ecosystem."
-		st := skippedStatus("needs_review", verdict.RecommendationNeedsReview, msg, prNumber)
-		st.DiscoverySource = plan.Source
-		return finishSkippedCIStatus(st, paths, options.failOn, options.getEnv)
-	}
-
-	if len(plan.Upgrades) > 1 {
-		_ = os.Remove(paths.reportPath)
-	}
-
 	evaluated := make([]evaluatedUpgrade, 0, len(plan.Upgrades))
 	overallRec := verdict.RecommendationGoodToGo
 
@@ -378,6 +418,11 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 		overallRec = worstRecommendation(overallRec, verdict.RecommendationNeedsReview)
 	}
 
+	updates := make([]ciUpdateStatus, 0, len(evaluated))
+	for _, item := range evaluated {
+		updates = append(updates, item.status)
+	}
+
 	defaultExit := verdict.ExitCode(overallRec)
 	exitCode, err := policyExitCode(overallRec, defaultExit, options.failOn)
 	if err != nil {
@@ -387,18 +432,15 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 			Message:                err.Error(),
 			PRNumber:               prNumber,
 			DiscoverySource:        plan.Source,
+			Updates:                updates,
 			Issues:                 plan.Issues,
+			Warnings:               plan.Warnings,
 			PolicyExitCode:         2,
 		}
-		if finishErr := finishCIStatus(status, paths, options.getEnv, true); finishErr != nil {
+		if finishErr := finishCIStatus(status, paths, options.getEnv, true, false); finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
 		return &exitError{code: 2, err: err}
-	}
-
-	updates := make([]ciUpdateStatus, 0, len(evaluated))
-	for _, item := range evaluated {
-		updates = append(updates, item.status)
 	}
 
 	buildSummary := renderMultiUpgradeMarkdown("# Limier Build Summary", plan, evaluated, overallRec, exitCode)
@@ -422,6 +464,7 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 		DiscoverySource:        plan.Source,
 		Updates:                updates,
 		Issues:                 plan.Issues,
+		Warnings:               plan.Warnings,
 		SummaryPath:            paths.summaryPath,
 		BuildSummaryPath:       paths.buildSummaryPath,
 		CommentPath:            paths.commentPath,
@@ -438,7 +481,7 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 		}
 	}
 
-	if err := finishCIStatus(status, paths, options.getEnv, false); err != nil {
+	if err := finishCIStatus(status, paths, options.getEnv, false, false); err != nil {
 		return err
 	}
 	if exitCode == 0 {
@@ -471,7 +514,6 @@ func ciErrorStatus(err error, paths ciPaths, prNumber int, upgrade dependencyUpg
 		Package:                upgrade.Package,
 		CurrentVersion:         upgrade.CurrentVersion,
 		CandidateVersion:       upgrade.CandidateVersion,
-		ReportPath:             paths.reportPath,
 		SummaryPath:            paths.summaryPath,
 		BuildSummaryPath:       paths.buildSummaryPath,
 		CommentPath:            paths.commentPath,
@@ -480,20 +522,22 @@ func ciErrorStatus(err error, paths ciPaths, prNumber int, upgrade dependencyUpg
 	}
 }
 
-func finishSkippedCIStatus(status ciStatus, paths ciPaths, failOn string, getenv func(string) string) error {
+func finishSkippedCIStatus(status ciStatus, paths ciPaths, failOn string, getenv func(string) string, planOnly bool) error {
 	defaultExit := verdict.ExitCode(verdict.Recommendation(status.OperatorRecommendation))
 	exitCode, err := policyExitCode(verdict.Recommendation(status.OperatorRecommendation), defaultExit, failOn)
 	if err != nil {
+		status.Status = "rerun"
+		status.OperatorRecommendation = string(verdict.RecommendationRerun)
 		status.PolicyExitCode = 2
 		status.Message = err.Error()
-		if finishErr := finishCIStatus(status, paths, getenv, true); finishErr != nil {
+		if finishErr := finishCIStatus(status, paths, getenv, true, planOnly); finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
 		return &exitError{code: 2, err: err}
 	}
 	status.PolicyExitCode = exitCode
 
-	if err := finishCIStatus(status, paths, getenv, true); err != nil {
+	if err := finishCIStatus(status, paths, getenv, true, planOnly); err != nil {
 		return err
 	}
 	if exitCode == 0 {
@@ -526,61 +570,34 @@ func ciOutputPaths(outputDir string) ciPaths {
 	}
 }
 
-func resolveDependencyPlan(ctx context.Context, options githubCIOptions, event githubPullRequestEvent, prNumber int, prAuthor string) (dependencyPlan, ciStatus, bool, error) {
-	dependencyFilesChanged, rawDependencyFilesChanged, signalOK := resolveDependencyFilesChangeSignal(options)
-	if !signalOK {
-		message := fmt.Sprintf("Unsupported dependency file change signal %q; use true, false, or unknown.", rawDependencyFilesChanged)
-		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, message, prNumber), false, errors.New(message)
+func resolveDependencyPlan(ctx context.Context, options githubCIOptions, event githubPullRequestEvent, prNumber int) (dependencyPlan, ciStatus, bool, error) {
+	eventName := strings.ToLower(strings.TrimSpace(options.getEnv("GITHUB_EVENT_NAME")))
+
+	// Refuse pull_request_target from forks (untrusted fork changes must not drive privileged
+	// review containers on a workflow that has base-repository secrets and write tokens).
+	if eventName == "pull_request_target" {
+		baseRepo := strings.TrimSpace(event.PullRequest.Base.Repo.FullName)
+		headRepo := strings.TrimSpace(event.PullRequest.Head.Repo.FullName)
+		if baseRepo == "" || headRepo == "" || !strings.EqualFold(baseRepo, headRepo) {
+			msg := "Refusing to run Limier on a fork pull_request_target event because untrusted fork changes must not drive privileged review containers with base-repository secrets; trigger this workflow on pull_request instead."
+			return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, errors.New(msg)
+		}
 	}
 
 	overrideEcosystem := firstNonEmpty(options.ecosystem, options.getEnv("LIMIER_CI_ECOSYSTEM"))
-	overridePackage := firstNonEmpty(options.packageName, options.getEnv("LIMIER_CI_PACKAGE"), options.getEnv("LIMIER_CI_DEPENDENCY_NAMES"))
-	overrideCurrent := firstNonEmpty(options.currentVersion, options.getEnv("LIMIER_CI_CURRENT"), options.getEnv("LIMIER_CI_PREVIOUS_VERSION"))
-	overrideCandidate := firstNonEmpty(options.candidateVersion, options.getEnv("LIMIER_CI_CANDIDATE"), options.getEnv("LIMIER_CI_NEW_VERSION"))
+	overridePackage := firstNonEmpty(options.packageName, options.getEnv("LIMIER_CI_PACKAGE"))
+	overrideCurrent := firstNonEmpty(options.currentVersion, options.getEnv("LIMIER_CI_CURRENT"))
+	overrideCandidate := firstNonEmpty(options.candidateVersion, options.getEnv("LIMIER_CI_CANDIDATE"))
 	hasExplicitOverride := overrideEcosystem != "" || overridePackage != "" || overrideCurrent != "" || overrideCandidate != ""
 
-	depEcosystem := firstNonEmpty(options.getEnv("DEPENDABOT_PACKAGE_ECOSYSTEM"))
-	depPackage := firstNonEmpty(options.getEnv("DEPENDABOT_DEPENDENCY_NAMES"))
-	depCurrent := firstNonEmpty(options.getEnv("DEPENDABOT_PREVIOUS_VERSION"))
-	depCandidate := firstNonEmpty(options.getEnv("DEPENDABOT_NEW_VERSION"))
-	hasDependabotMeta := depEcosystem != "" || depPackage != "" || depCurrent != "" || depCandidate != ""
+	isPREvent := eventName == "pull_request" || eventName == "pull_request_target" ||
+		event.PullRequest.Base.SHA != "" || event.PullRequest.Head.SHA != "" || event.PullRequest.Number != 0
 
-	rawEcosystem := firstNonEmpty(overrideEcosystem, depEcosystem)
-	rawPackage := firstNonEmpty(overridePackage, depPackage)
-	current := firstNonEmpty(overrideCurrent, depCurrent)
-	candidate := firstNonEmpty(overrideCandidate, depCandidate)
-
-	if metadataLookupFailed(options, prAuthor) && (rawEcosystem == "" || rawPackage == "" || current == "" || candidate == "") {
-		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, "Dependabot metadata lookup failed, so Limier could not safely determine the dependency update.", prNumber), false, nil
-	}
-
-	// Single-package explicit override or complete single-package Dependabot metadata takes precedence.
-	if hasExplicitOverride {
-		return resolveSingleMetadataUpgrade(rawEcosystem, rawPackage, current, candidate, "override", prNumber)
-	}
-
-	if hasDependabotMeta {
-		packages := dependencyNames(rawPackage)
-		ecosystem := normalizeDependabotEcosystem(rawEcosystem)
-		if ecosystem != "" && len(packages) == 1 && current != "" && candidate != "" {
-			if _, err := adapters.Lookup(ecosystem); err != nil {
-				return dependencyPlan{}, skippedStatus("needs_review", verdict.RecommendationNeedsReview, fmt.Sprintf("Ecosystem %q is not supported by this Limier integration.", rawEcosystem), prNumber), false, nil
-			}
-			return dependencyPlan{
-				Source: "dependabot",
-				Upgrades: []dependencyUpgrade{{
-					Ecosystem:        ecosystem,
-					Package:          packages[0],
-					CurrentVersion:   strings.TrimSpace(current),
-					CandidateVersion: strings.TrimSpace(candidate),
-				}},
-			}, ciStatus{}, true, nil
-		}
-		// Grouped or partial Dependabot metadata falls through to git diff inspection when available.
-	}
-
-	if !hasDependabotMeta && dependencyFilesChanged == dependencyFilesChangeNo {
-		return dependencyPlan{}, skippedStatus("not_applicable", verdict.RecommendationGoodToGo, "No dependency-relevant files changed, so Limier did not run.", prNumber), false, nil
+	// B1: On pull request events, validate payload SHAs before applying flag/env precedence so
+	// environment defaults such as LIMIER_CI_HEAD_REF=HEAD cannot mask a missing PR head SHA.
+	if isPREvent && (strings.TrimSpace(event.PullRequest.Base.SHA) == "" || strings.TrimSpace(event.PullRequest.Head.SHA) == "") {
+		msg := "Pull request event is missing pull_request.base.sha or pull_request.head.sha; cannot safely inspect the PR diff."
+		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, errors.New(msg)
 	}
 
 	baseRef := firstNonEmpty(
@@ -591,35 +608,41 @@ func resolveDependencyPlan(ctx context.Context, options githubCIOptions, event g
 	headRef := firstNonEmpty(
 		options.headRef,
 		options.getEnv("LIMIER_CI_HEAD_REF"),
-		"HEAD",
+		event.PullRequest.Head.SHA,
 	)
+
+	// B4: Never allow explicit single-package overrides to bypass PR/base-ref git diff inspection.
+	if hasExplicitOverride && (baseRef != "" || isPREvent) {
+		msg := "Explicit --ecosystem/--package/--current/--candidate overrides cannot be combined with pull request or --base-ref diff inspection; remove the overrides so Limier inspects the full PR diff."
+		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, errors.New(msg)
+	}
+
+	if hasExplicitOverride {
+		return resolveSingleOverrideUpgrade(overrideEcosystem, overridePackage, overrideCurrent, overrideCandidate, prNumber)
+	}
+
+	if !isPREvent && baseRef != "" && headRef == "" {
+		headRef = "HEAD"
+	}
 
 	if baseRef != "" {
 		repoDir := firstNonEmpty(options.repoDir, options.getEnv("LIMIER_CI_REPO"), ".")
-		return resolveGitDiffPlan(ctx, repoDir, baseRef, headRef, options.maxUpdates, dependencyFilesChanged, prNumber)
+		return resolveGitDiffPlan(ctx, repoDir, baseRef, headRef, options.maxUpdates, prNumber)
 	}
 
-	if hasDependabotMeta {
-		return resolveSingleMetadataUpgrade(rawEcosystem, rawPackage, current, candidate, "dependabot", prNumber)
-	}
-
-	switch dependencyFilesChanged {
-	case dependencyFilesChangeYes:
-		return dependencyPlan{}, skippedStatus("needs_review", verdict.RecommendationNeedsReview, "Dependency-relevant files changed, but no dependency metadata was available; review this update manually.", prNumber), false, nil
-	default:
-		return dependencyPlan{}, skippedStatus("needs_review", verdict.RecommendationNeedsReview, "No dependency metadata was available and dependency-file changes were not classified; review this update manually.", prNumber), false, nil
-	}
+	// Non-PR context (for example push, merge_group, or workflow_dispatch without overrides or --base-ref).
+	return dependencyPlan{}, skippedStatus("not_applicable", verdict.RecommendationGoodToGo, "No pull request or base ref context was provided, so Limier did not run.", prNumber), false, nil
 }
 
-func resolveSingleMetadataUpgrade(rawEcosystem string, rawPackage string, current string, candidate string, source string, prNumber int) (dependencyPlan, ciStatus, bool, error) {
-	ecosystem := normalizeDependabotEcosystem(rawEcosystem)
+func resolveSingleOverrideUpgrade(rawEcosystem string, rawPackage string, current string, candidate string, prNumber int) (dependencyPlan, ciStatus, bool, error) {
+	ecosystem := normalizeEcosystem(rawEcosystem)
 	if ecosystem == "" || rawPackage == "" || current == "" || candidate == "" {
-		return dependencyPlan{}, skippedStatus("needs_review", verdict.RecommendationNeedsReview, "Dependency metadata was incomplete; review this update manually.", prNumber), false, nil
+		return dependencyPlan{}, skippedStatus("needs_review", verdict.RecommendationNeedsReview, "Dependency metadata override was incomplete; provide ecosystem, package, current, and candidate.", prNumber), false, nil
 	}
 
 	packages := dependencyNames(rawPackage)
 	if len(packages) != 1 {
-		return dependencyPlan{}, skippedStatus("needs_review", verdict.RecommendationNeedsReview, fmt.Sprintf("Limier needs exactly one dependency; got %d (%s).", len(packages), strings.Join(packages, ", ")), prNumber), false, nil
+		return dependencyPlan{}, skippedStatus("needs_review", verdict.RecommendationNeedsReview, fmt.Sprintf("Limier override accepts exactly one dependency; got %d (%s).", len(packages), strings.Join(packages, ", ")), prNumber), false, nil
 	}
 
 	if _, err := adapters.Lookup(ecosystem); err != nil {
@@ -627,7 +650,7 @@ func resolveSingleMetadataUpgrade(rawEcosystem string, rawPackage string, curren
 	}
 
 	return dependencyPlan{
-		Source: source,
+		Source: "override",
 		Upgrades: []dependencyUpgrade{{
 			Ecosystem:        ecosystem,
 			Package:          packages[0],
@@ -637,16 +660,19 @@ func resolveSingleMetadataUpgrade(rawEcosystem string, rawPackage string, curren
 	}, ciStatus{}, true, nil
 }
 
-func resolveGitDiffPlan(ctx context.Context, repoDir string, baseRef string, headRef string, maxUpdates int, depFilesSignal dependencyFilesChangeSignal, prNumber int) (dependencyPlan, ciStatus, bool, error) {
+func resolveGitDiffPlan(ctx context.Context, repoDir string, baseRef string, headRef string, maxUpdates int, prNumber int) (dependencyPlan, ciStatus, bool, error) {
 	diffResult, err := depdiff.ExtractGit(ctx, repoDir, baseRef, headRef)
 	if err != nil {
-		msg := fmt.Sprintf("Failed to inspect dependency changes in git diff (%s..%s): %v. Ensure checkout history includes the PR base commit (for example fetch-depth: 0).", baseRef, headRef, err)
-		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, nil
+		msg := fmt.Sprintf("Failed to inspect dependency changes in git diff (%s..%s): %v. Ensure both base and head commits are present in the checkout (for example fetch-depth: 0).", baseRef, headRef, err)
+		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, errors.New(msg)
 	}
 
 	plan := dependencyPlan{
 		Source:   "git_diff",
 		Removals: diffResult.Removals,
+		Warnings: diffResult.Warnings,
+		BaseSHA:  diffResult.BaseSHA,
+		HeadSHA:  diffResult.HeadSHA,
 	}
 	for _, issue := range diffResult.Issues {
 		plan.Issues = append(plan.Issues, issue.Message)
@@ -675,13 +701,17 @@ func resolveGitDiffPlan(ctx context.Context, repoDir string, baseRef string, hea
 	}
 
 	if len(plan.Upgrades) == 0 {
-		if len(diffResult.DependencyFiles) == 0 && len(plan.Issues) == 0 && depFilesSignal != dependencyFilesChangeYes {
-			return dependencyPlan{}, skippedStatus("not_applicable", verdict.RecommendationGoodToGo, "No dependency-relevant files changed in the git diff, so Limier did not run.", prNumber), false, nil
+		if len(diffResult.DependencyFiles) == 0 && len(plan.Issues) == 0 {
+			st := skippedStatus("not_applicable", verdict.RecommendationGoodToGo, "No dependency-relevant files changed in the git diff, so Limier did not run.", prNumber)
+			st.DiscoverySource = "git_diff"
+			st.Warnings = plan.Warnings
+			return dependencyPlan{}, st, false, nil
 		}
 		if len(plan.Issues) > 0 {
 			st := skippedStatus("needs_review", verdict.RecommendationNeedsReview, fmt.Sprintf("Dependency changes in the git diff require manual review: %s.", strings.Join(plan.Issues, "; ")), prNumber)
 			st.DiscoverySource = "git_diff"
 			st.Issues = plan.Issues
+			st.Warnings = plan.Warnings
 			return dependencyPlan{}, st, false, nil
 		}
 		if len(plan.Removals) > 0 {
@@ -691,10 +721,12 @@ func resolveGitDiffPlan(ctx context.Context, repoDir string, baseRef string, hea
 			}
 			st := skippedStatus("needs_review", verdict.RecommendationNeedsReview, fmt.Sprintf("Only dependency removals were detected in the git diff (%s); review this update manually.", strings.Join(names, ", ")), prNumber)
 			st.DiscoverySource = "git_diff"
+			st.Warnings = plan.Warnings
 			return dependencyPlan{}, st, false, nil
 		}
 		st := skippedStatus("needs_review", verdict.RecommendationNeedsReview, "Dependency-relevant files changed, but no comparable package version upgrades were detected in the git diff; review this update manually.", prNumber)
 		st.DiscoverySource = "git_diff"
+		st.Warnings = plan.Warnings
 		return dependencyPlan{}, st, false, nil
 	}
 
@@ -826,50 +858,15 @@ func renderMultiUpgradeMarkdown(title string, plan dependencyPlan, evaluated []e
 		}
 	}
 
+	if len(plan.Warnings) > 0 {
+		lines = append(lines, "", "### Warnings", "")
+		for _, w := range plan.Warnings {
+			lines = append(lines, "- "+w)
+		}
+	}
+
 	lines = append(lines, "")
 	return strings.Join(lines, "\n")
-}
-
-type dependencyFilesChangeSignal int
-
-const (
-	dependencyFilesChangeUnknown dependencyFilesChangeSignal = iota
-	dependencyFilesChangeNo
-	dependencyFilesChangeYes
-)
-
-func resolveDependencyFilesChangeSignal(options githubCIOptions) (dependencyFilesChangeSignal, string, bool) {
-	raw := firstNonEmpty(
-		options.dependencyFilesChanged,
-		options.getEnv("LIMIER_CI_DEPENDENCY_FILES_CHANGED"),
-	)
-	if raw == "" {
-		return dependencyFilesChangeUnknown, "", true
-	}
-
-	switch strings.ToLower(raw) {
-	case "1", "true", "yes":
-		return dependencyFilesChangeYes, raw, true
-	case "0", "false", "no":
-		return dependencyFilesChangeNo, raw, true
-	case "unknown":
-		return dependencyFilesChangeUnknown, raw, true
-	default:
-		return dependencyFilesChangeUnknown, raw, false
-	}
-}
-
-func metadataLookupFailed(options githubCIOptions, prAuthor string) bool {
-	outcome := strings.ToLower(firstNonEmpty(options.metadataOutcome, options.getEnv("DEPENDABOT_METADATA_OUTCOME")))
-	if outcome == "" || outcome == "success" {
-		return false
-	}
-
-	return isDependabotLogin(prAuthor)
-}
-
-func isDependabotLogin(login string) bool {
-	return strings.EqualFold(strings.TrimSpace(login), "dependabot[bot]")
 }
 
 func skippedStatus(status string, recommendation verdict.Recommendation, message string, prNumber int) ciStatus {
@@ -881,11 +878,11 @@ func skippedStatus(status string, recommendation verdict.Recommendation, message
 	}
 }
 
-func normalizeDependabotEcosystem(value string) string {
+func normalizeEcosystem(value string) string {
 	switch strings.ToLower(strings.TrimSpace(value)) {
 	case "npm", "npm_and_yarn":
 		return "npm"
-	case "pip", "pip-compile", "pipenv", "poetry":
+	case "pip", "pip-compile", "pipenv", "poetry", "uv":
 		return "pip"
 	case "cargo":
 		return "cargo"
@@ -905,27 +902,40 @@ func dependencyNames(value string) []string {
 	return names
 }
 
-func writeRenderedCIOutputs(runReport report.Report, paths ciPaths) error {
+func writeRenderedCIOutputs(runReport report.Report, warnings []string, paths ciPaths) error {
 	buildSummary, err := render.Render(runReport, render.FormatBuildSummary)
 	if err != nil {
 		return fmt.Errorf("render build summary: %w", err)
 	}
-	if err := writeCommandOutput(paths.buildSummaryPath, buildSummary); err != nil {
-		return err
-	}
-
 	comment, err := render.Render(runReport, render.FormatGitHubComment)
 	if err != nil {
 		return fmt.Errorf("render GitHub comment: %w", err)
 	}
+	if len(warnings) > 0 {
+		block := formatWarningsMarkdown(warnings)
+		buildSummary = strings.TrimRight(buildSummary, "\n") + "\n\n" + block
+		comment = strings.TrimRight(comment, "\n") + "\n\n" + block
+	}
+	if err := writeCommandOutput(paths.buildSummaryPath, buildSummary); err != nil {
+		return err
+	}
 	if err := writeCommandOutput(paths.commentPath, comment); err != nil {
 		return err
 	}
-
 	return nil
 }
 
-func finishCIStatus(status ciStatus, paths ciPaths, getenv func(string) string, overwriteMarkdown bool) error {
+func formatWarningsMarkdown(warnings []string) string {
+	var lines []string
+	lines = append(lines, "### Warnings", "")
+	for _, w := range warnings {
+		lines = append(lines, "- "+w)
+	}
+	lines = append(lines, "")
+	return strings.Join(lines, "\n")
+}
+
+func finishCIStatus(status ciStatus, paths ciPaths, getenv func(string) string, overwriteMarkdown bool, emitNeedsRunFalse bool) error {
 	status.StatusPath = paths.statusPath
 	if status.BuildSummaryPath == "" {
 		status.BuildSummaryPath = paths.buildSummaryPath
@@ -966,7 +976,7 @@ func finishCIStatus(status ciStatus, paths ciPaths, getenv func(string) string, 
 		return &exitError{code: 2, err: fmt.Errorf("write CI status: %w", err)}
 	}
 
-	if err := writeGitHubStepOutputs(status, getenv); err != nil {
+	if err := writeGitHubStepOutputs(status, getenv, emitNeedsRunFalse); err != nil {
 		return &exitError{code: 2, err: err}
 	}
 
@@ -981,11 +991,29 @@ func skippedMarkdown(status ciStatus) string {
 	if strings.TrimSpace(status.Message) != "" {
 		lines = append(lines, fmt.Sprintf("- Why: %s", status.Message))
 	}
+	if len(status.Issues) > 0 {
+		lines = append(lines, "", "### Manual Review Items", "")
+		for _, issue := range status.Issues {
+			lines = append(lines, "- "+issue)
+		}
+	}
+	if len(status.Warnings) > 0 {
+		lines = append(lines, "", "### Warnings", "")
+		for _, w := range status.Warnings {
+			lines = append(lines, "- "+w)
+		}
+	}
 	lines = append(lines, "")
 	return strings.Join(lines, "\n")
 }
 
-func writeGitHubStepOutputs(status ciStatus, getenv func(string) string) error {
+func sanitizeGitHubOutput(value string) string {
+	value = strings.ReplaceAll(value, "\r", " ")
+	value = strings.ReplaceAll(value, "\n", " ")
+	return value
+}
+
+func writeGitHubPlanOutputs(plan dependencyPlan, getenv func(string) string) error {
 	if getenv == nil {
 		getenv = os.Getenv
 	}
@@ -994,22 +1022,48 @@ func writeGitHubStepOutputs(status ciStatus, getenv func(string) string) error {
 		return nil
 	}
 
-	sanitize := func(value string) string {
-		value = strings.ReplaceAll(value, "\r", " ")
-		value = strings.ReplaceAll(value, "\n", " ")
-		return value
+	lines := []string{
+		"needs-run=true",
+		"resolved-base-sha=" + sanitizeGitHubOutput(plan.BaseSHA),
+		"resolved-head-sha=" + sanitizeGitHubOutput(plan.HeadSHA),
+		"planned-upgrades=" + strconv.Itoa(len(plan.Upgrades)),
+		"discovery-source=" + sanitizeGitHubOutput(plan.Source),
 	}
 
-	lines := []string{
-		"status=" + sanitize(status.Status),
-		"operator-recommendation=" + sanitize(status.OperatorRecommendation),
-		"report-path=" + sanitize(status.ReportPath),
-		"summary-path=" + sanitize(status.SummaryPath),
-		"build-summary-path=" + sanitize(status.BuildSummaryPath),
-		"comment-path=" + sanitize(status.CommentPath),
-		"status-path=" + sanitize(status.StatusPath),
-		"policy-exit-code=" + strconv.Itoa(status.PolicyExitCode),
+	file, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return fmt.Errorf("open GITHUB_OUTPUT %q: %w", outputPath, err)
 	}
+	if _, err := file.WriteString(strings.Join(lines, "\n") + "\n"); err != nil {
+		_ = file.Close()
+		return err
+	}
+	return file.Close()
+}
+
+func writeGitHubStepOutputs(status ciStatus, getenv func(string) string, emitNeedsRunFalse bool) error {
+	if getenv == nil {
+		getenv = os.Getenv
+	}
+	outputPath := strings.TrimSpace(getenv("GITHUB_OUTPUT"))
+	if outputPath == "" {
+		return nil
+	}
+
+	var lines []string
+	if emitNeedsRunFalse {
+		lines = append(lines, "needs-run=false")
+	}
+	lines = append(lines,
+		"status="+sanitizeGitHubOutput(status.Status),
+		"operator-recommendation="+sanitizeGitHubOutput(status.OperatorRecommendation),
+		"report-path="+sanitizeGitHubOutput(status.ReportPath),
+		"summary-path="+sanitizeGitHubOutput(status.SummaryPath),
+		"build-summary-path="+sanitizeGitHubOutput(status.BuildSummaryPath),
+		"comment-path="+sanitizeGitHubOutput(status.CommentPath),
+		"status-path="+sanitizeGitHubOutput(status.StatusPath),
+		"policy-exit-code="+strconv.Itoa(status.PolicyExitCode),
+	)
 
 	file, err := os.OpenFile(outputPath, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
 	if err != nil {
@@ -1034,14 +1088,17 @@ type githubPullRequestEvent struct {
 	Number      int `json:"number"`
 	PullRequest struct {
 		Number int `json:"number"`
-		User   struct {
-			Login string `json:"login"`
-		} `json:"user"`
-		Base struct {
-			SHA string `json:"sha"`
+		Base   struct {
+			SHA  string `json:"sha"`
+			Repo struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
 		} `json:"base"`
 		Head struct {
-			SHA string `json:"sha"`
+			SHA  string `json:"sha"`
+			Repo struct {
+				FullName string `json:"full_name"`
+			} `json:"repo"`
 		} `json:"head"`
 	} `json:"pull_request"`
 }

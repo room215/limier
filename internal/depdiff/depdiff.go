@@ -3,9 +3,11 @@ package depdiff
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"os/exec"
 	"path"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -38,12 +40,16 @@ type Result struct {
 	Issues          []Issue
 	Removals        []Removal
 	DependencyFiles []string
+	Warnings        []string
+	BaseSHA         string
+	HeadSHA         string
 }
 
 type FileChange struct {
 	Path        string
-	OldPath     string
 	Status      string
+	OldMode     string
+	NewMode     string
 	BaseContent []byte
 	HeadContent []byte
 }
@@ -64,7 +70,8 @@ type classifiedFile struct {
 }
 
 var (
-	requirementsNamePattern = regexp.MustCompile(`(?i)^(requirements[^/]*|[^/]+-requirements)\.txt$`)
+	requirementsNamePattern = regexp.MustCompile(`(?i)^(requirements[^/]*|[^/]+-requirements)\.(txt|in)$`)
+	constraintsNamePattern  = regexp.MustCompile(`(?i)^(constraints[^/]*|[^/]+-constraints)\.(txt|in)$`)
 	workflowPolicyPattern   = regexp.MustCompile(`^\.github/workflows/(limier|dependency-review).*\.ya?ml$`)
 )
 
@@ -74,11 +81,13 @@ func ExtractGit(ctx context.Context, repoDir string, baseRef string, headRef str
 	if strings.TrimSpace(repoDir) == "" {
 		repoDir = "."
 	}
+	absRepoDir, err := filepath.Abs(repoDir)
+	if err != nil {
+		return Result{}, fmt.Errorf("resolve repository path %q: %w", repoDir, err)
+	}
+
 	baseRef = strings.TrimSpace(baseRef)
 	headRef = strings.TrimSpace(headRef)
-	if headRef == "" {
-		headRef = "HEAD"
-	}
 	if err := validateGitRef("base", baseRef); err != nil {
 		return Result{}, err
 	}
@@ -86,50 +95,53 @@ func ExtractGit(ctx context.Context, repoDir string, baseRef string, headRef str
 		return Result{}, err
 	}
 
-	entries, err := gitDiffNameStatus(ctx, repoDir, baseRef, headRef)
+	baseSHA, err := gitRevParseCommit(ctx, absRepoDir, baseRef)
+	if err != nil {
+		return Result{}, fmt.Errorf("resolve base commit %q: %w", baseRef, err)
+	}
+	headSHA, err := gitRevParseCommit(ctx, absRepoDir, headRef)
+	if err != nil {
+		return Result{}, fmt.Errorf("resolve head commit %q: %w", headRef, err)
+	}
+
+	effectiveBase, warning, err := gitResolveMergeBase(ctx, absRepoDir, baseSHA, headSHA)
+	if err != nil {
+		return Result{}, err
+	}
+
+	entries, err := gitDiffRaw(ctx, absRepoDir, effectiveBase, headSHA)
 	if err != nil {
 		return Result{}, err
 	}
 
 	changes := make([]FileChange, 0, len(entries))
 	for _, entry := range entries {
-		// Only fetch file blobs for dependency-relevant paths.
+		isSubmodule := entry.oldMode == "160000" || entry.newMode == "160000"
 		classified := classifyFilePath(entry.path)
-		if classified.role == roleNone && entry.oldPath != "" {
-			classified = classifyFilePath(entry.oldPath)
-		}
-		if classified.role == roleNone {
+		if !isSubmodule && classified.role == roleNone {
 			continue
 		}
 
+		isSymlink := entry.oldMode == "120000" || entry.newMode == "120000"
 		change := FileChange{
 			Path:    entry.path,
-			OldPath: entry.oldPath,
 			Status:  entry.status,
+			OldMode: entry.oldMode,
+			NewMode: entry.newMode,
 		}
-		if classified.role == roleManifest || classified.role == roleLockfile {
-			if entry.hasBase() {
-				basePath := entry.path
-				readBase := true
-				if entry.oldPath != "" {
-					basePath = entry.oldPath
-					oldClass := classifyFilePath(entry.oldPath)
-					if oldClass.role != roleManifest && oldClass.role != roleLockfile {
-						readBase = false
-					}
-				}
-				if readBase {
-					content, err := gitShowFile(ctx, repoDir, baseRef, basePath)
-					if err != nil {
-						return Result{}, fmt.Errorf("read base file %q at %s: %w", basePath, baseRef, err)
-					}
-					change.BaseContent = content
-				}
-			}
-			if entry.hasHead() && classifyFilePath(entry.path).role != roleNone {
-				content, err := gitShowFile(ctx, repoDir, headRef, entry.path)
+		// Never read symlink target text or submodule gitlinks as manifest/lockfile content.
+		if !isSubmodule && !isSymlink && (classified.role == roleManifest || classified.role == roleLockfile) {
+			if entry.hasBaseBlob() {
+				content, err := gitCatFileBlob(ctx, absRepoDir, entry.oldHash)
 				if err != nil {
-					return Result{}, fmt.Errorf("read head file %q at %s: %w", entry.path, headRef, err)
+					return Result{}, fmt.Errorf("read base blob %s for %q: %w", entry.oldHash, entry.path, err)
+				}
+				change.BaseContent = content
+			}
+			if entry.hasHeadBlob() {
+				content, err := gitCatFileBlob(ctx, absRepoDir, entry.newHash)
+				if err != nil {
+					return Result{}, fmt.Errorf("read head blob %s for %q: %w", entry.newHash, entry.path, err)
 				}
 				change.HeadContent = content
 			}
@@ -137,81 +149,57 @@ func ExtractGit(ctx context.Context, repoDir string, baseRef string, headRef str
 		changes = append(changes, change)
 	}
 
-	return ExtractChanges(changes), nil
+	result := ExtractChanges(changes)
+	result.BaseSHA = baseSHA
+	result.HeadSHA = headSHA
+	if warning != "" {
+		result.Warnings = append(result.Warnings, warning)
+	}
+	return result, nil
 }
 
 // ExtractChanges parses a set of base/head dependency file changes without
 // invoking git, making parser behavior directly unit-testable.
 func ExtractChanges(changes []FileChange) Result {
 	var (
-		npmChanges     []FileChange
-		pipChanges     []FileChange
-		cargoChanges   []FileChange
-		pipfileLockDir = map[string]struct{}{}
-		depFilesSeen   = map[string]struct{}{}
-		result         Result
+		npmChanges   []FileChange
+		pipChanges   []FileChange
+		cargoChanges []FileChange
+		depFilesSeen = map[string]struct{}{}
+		result       Result
 	)
 
 	for _, change := range changes {
-		c := classifyFilePath(change.Path)
-		if c.role == roleNone && change.OldPath != "" {
-			oldC := classifyFilePath(change.OldPath)
-			if oldC.role != roleNone {
-				depFilesSeen[change.OldPath] = struct{}{}
-			}
+		if change.OldMode == "160000" || change.NewMode == "160000" {
+			depFilesSeen[change.Path] = struct{}{}
+			result.Issues = append(result.Issues, Issue{
+				File:    change.Path,
+				Message: fmt.Sprintf("git submodule changed: %s", change.Path),
+			})
 			continue
 		}
+
+		c := classifyFilePath(change.Path)
 		if c.role == roleNone {
 			continue
 		}
 		depFilesSeen[change.Path] = struct{}{}
-		if c.ecosystem == "pip" && c.kind == "pipfile_lock" {
-			pipfileLockDir[path.Dir(change.Path)] = struct{}{}
-		}
-	}
 
-	for _, change := range changes {
-		c := classifyFilePath(change.Path)
-		if c.role == roleNone && change.OldPath != "" {
-			oldC := classifyFilePath(change.OldPath)
-			switch oldC.role {
-			case roleUnsupported:
-				result.Issues = append(result.Issues, Issue{
-					Ecosystem: oldC.ecosystem,
-					File:      change.OldPath,
-					Message:   fmt.Sprintf("unsupported dependency or policy file renamed: %s -> %s", change.OldPath, change.Path),
-				})
-			case roleManifest, roleLockfile:
-				deleted := FileChange{
-					Path:        change.OldPath,
-					Status:      "D",
-					BaseContent: change.BaseContent,
-				}
-				switch oldC.ecosystem {
-				case "npm":
-					npmChanges = append(npmChanges, deleted)
-				case "pip":
-					pipChanges = append(pipChanges, deleted)
-				case "cargo":
-					cargoChanges = append(cargoChanges, deleted)
-				}
-			}
-			continue
-		}
-		switch c.role {
-		case roleNone:
-			continue
-		case roleUnsupported:
-			// If Pipfile changed alongside Pipfile.lock in the same directory, Pipfile.lock covers it.
-			if c.kind == "pipfile" {
-				if _, ok := pipfileLockDir[path.Dir(change.Path)]; ok {
-					continue
-				}
-			}
+		if change.OldMode == "120000" || change.NewMode == "120000" {
 			result.Issues = append(result.Issues, Issue{
 				Ecosystem: c.ecosystem,
 				File:      change.Path,
-				Message:   fmt.Sprintf("unsupported dependency or policy file changed: %s", change.Path),
+				Message:   fmt.Sprintf("symlink dependency or config file changed: %s", change.Path),
+			})
+			continue
+		}
+
+		switch c.role {
+		case roleUnsupported:
+			result.Issues = append(result.Issues, Issue{
+				Ecosystem: c.ecosystem,
+				File:      change.Path,
+				Message:   fmt.Sprintf("unsupported dependency, vendored, or policy file changed: %s", change.Path),
 			})
 		case roleManifest, roleLockfile:
 			switch c.ecosystem {
@@ -238,6 +226,7 @@ func ExtractChanges(changes []FileChange) Result {
 
 func classifyFilePath(filePath string) classifiedFile {
 	clean := path.Clean(strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/")))
+	clean = strings.TrimPrefix(clean, "./")
 	if clean == "" || clean == "." {
 		return classifiedFile{}
 	}
@@ -246,17 +235,47 @@ func classifyFilePath(filePath string) classifiedFile {
 		return classifiedFile{role: roleUnsupported, kind: "policy"}
 	}
 
+	segments := strings.Split(clean, "/")
+	for i, seg := range segments {
+		if seg == "node_modules" && i < len(segments)-1 {
+			return classifiedFile{ecosystem: "npm", role: roleUnsupported, kind: "vendored"}
+		}
+		if seg == "vendor" && i < len(segments)-1 {
+			return classifiedFile{role: roleUnsupported, kind: "vendored"}
+		}
+		if seg == ".yarn" && i+1 < len(segments) {
+			switch segments[i+1] {
+			case "cache", "unplugged", "patches", "plugins", "releases":
+				return classifiedFile{ecosystem: "npm", role: roleUnsupported, kind: "yarn_vendored"}
+			}
+		}
+	}
+
 	base := path.Base(clean)
-	dir := path.Dir(clean)
+	lowerBase := strings.ToLower(base)
+
+	if base == ".gitmodules" {
+		return classifiedFile{role: roleUnsupported, kind: "submodule"}
+	}
+	if strings.HasSuffix(lowerBase, ".tgz") || strings.HasSuffix(lowerBase, ".whl") || strings.HasSuffix(lowerBase, ".crate") {
+		return classifiedFile{role: roleUnsupported, kind: "package_archive"}
+	}
 
 	if clean == ".cargo/config" || clean == ".cargo/config.toml" || strings.HasSuffix(clean, "/.cargo/config") || strings.HasSuffix(clean, "/.cargo/config.toml") {
 		return classifiedFile{ecosystem: "cargo", role: roleUnsupported, kind: "registry_config"}
 	}
 	switch base {
-	case ".npmrc", ".yarnrc", ".yarnrc.yml":
+	case ".npmrc", ".yarnrc", ".yarnrc.yml", "pnpm-workspace.yaml", ".pnpmfile.cjs", "pnpmfile.js":
 		return classifiedFile{ecosystem: "npm", role: roleUnsupported, kind: "registry_config"}
-	case "pip.conf", "pip.ini":
+	case "pip.conf", "pip.ini", "setup.py", "setup.cfg", "uv.toml", "poetry.toml":
 		return classifiedFile{ecosystem: "pip", role: roleUnsupported, kind: "registry_config"}
+	}
+	if strings.HasPrefix(base, ".pnp.") {
+		return classifiedFile{ecosystem: "npm", role: roleUnsupported, kind: "pnp_vendored"}
+	}
+
+	if constraintsNamePattern.MatchString(base) || ((strings.HasSuffix(lowerBase, ".txt") || strings.HasSuffix(lowerBase, ".in")) && hasDirSegment(segments, "constraints")) {
+		return classifiedFile{ecosystem: "pip", role: roleUnsupported, kind: "constraints"}
 	}
 
 	switch base {
@@ -270,21 +289,21 @@ func classifyFilePath(filePath string) classifiedFile {
 		return classifiedFile{ecosystem: "npm", role: roleLockfile, kind: "yarn_lock"}
 	case "pyproject.toml":
 		return classifiedFile{ecosystem: "pip", role: roleManifest, kind: "pyproject_toml"}
+	case "Pipfile":
+		return classifiedFile{ecosystem: "pip", role: roleManifest, kind: "pipfile"}
 	case "poetry.lock":
 		return classifiedFile{ecosystem: "pip", role: roleLockfile, kind: "poetry_lock"}
 	case "uv.lock":
 		return classifiedFile{ecosystem: "pip", role: roleLockfile, kind: "uv_lock"}
 	case "Pipfile.lock":
 		return classifiedFile{ecosystem: "pip", role: roleLockfile, kind: "pipfile_lock"}
-	case "Pipfile":
-		return classifiedFile{ecosystem: "pip", role: roleUnsupported, kind: "pipfile"}
 	case "Cargo.toml":
 		return classifiedFile{ecosystem: "cargo", role: roleManifest, kind: "cargo_toml"}
 	case "Cargo.lock":
 		return classifiedFile{ecosystem: "cargo", role: roleLockfile, kind: "cargo_lock"}
 	}
 
-	if requirementsNamePattern.MatchString(base) || (strings.HasSuffix(strings.ToLower(base), ".txt") && (dir == "requirements" || strings.HasSuffix(dir, "/requirements"))) {
+	if requirementsNamePattern.MatchString(base) || ((strings.HasSuffix(lowerBase, ".txt") || strings.HasSuffix(lowerBase, ".in")) && hasDirSegment(segments, "requirements")) {
 		return classifiedFile{ecosystem: "pip", role: roleManifest, kind: "requirements_txt"}
 	}
 
@@ -298,6 +317,8 @@ func classifyFilePath(filePath string) classifiedFile {
 		"pubspec.yaml", "pubspec.lock",
 		"mix.exs", "mix.lock",
 		"bun.lock", "bun.lockb",
+		"deno.lock",
+		"pdm.lock", "pylock.toml",
 		"flake.lock":
 		return classifiedFile{role: roleUnsupported, kind: base}
 	}
@@ -305,18 +326,33 @@ func classifyFilePath(filePath string) classifiedFile {
 	return classifiedFile{}
 }
 
-type gitDiffEntry struct {
+func hasDirSegment(segments []string, target string) bool {
+	if len(segments) < 2 {
+		return false
+	}
+	for _, seg := range segments[:len(segments)-1] {
+		if strings.EqualFold(seg, target) {
+			return true
+		}
+	}
+	return false
+}
+
+type gitRawDiffEntry struct {
+	oldMode string
+	newMode string
+	oldHash string
+	newHash string
 	status  string
 	path    string
-	oldPath string
 }
 
-func (e gitDiffEntry) hasBase() bool {
-	return len(e.status) > 0 && e.status[0] != 'A' && e.status[0] != 'C'
+func (e gitRawDiffEntry) hasBaseBlob() bool {
+	return e.oldHash != "" && !zeroGitHashPattern.MatchString(e.oldHash) && e.oldMode != "000000"
 }
 
-func (e gitDiffEntry) hasHead() bool {
-	return len(e.status) > 0 && e.status[0] != 'D'
+func (e gitRawDiffEntry) hasHeadBlob() bool {
+	return e.newHash != "" && !zeroGitHashPattern.MatchString(e.newHash) && e.newMode != "000000"
 }
 
 func validateGitRef(label string, ref string) error {
@@ -334,57 +370,113 @@ func validateGitRef(label string, ref string) error {
 	return nil
 }
 
-func gitDiffNameStatus(ctx context.Context, repoDir string, baseRef string, headRef string) ([]gitDiffEntry, error) {
-	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoDir, "diff", "--name-status", "-z", baseRef, headRef, "--")
+// gitCommand builds a git command scoped to absRepoDir.
+// Passing safe.directory=<absRepoDir> is required when limier-action runs limier
+// under sudo (root) against a workspace owned by the GitHub runner user.
+func gitCommand(ctx context.Context, absRepoDir string, args ...string) *exec.Cmd {
+	fullArgs := make([]string, 0, len(args)+4)
+	fullArgs = append(fullArgs, "-c", "safe.directory="+absRepoDir, "-C", absRepoDir)
+	fullArgs = append(fullArgs, args...)
+	return exec.CommandContext(ctx, "git", fullArgs...)
+}
+
+func gitRevParseCommit(ctx context.Context, absRepoDir string, ref string) (string, error) {
+	cmd := gitCommand(ctx, absRepoDir, "rev-parse", "--verify", "--quiet", ref+"^{commit}")
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git diff %s..%s: %w (stderr: %s)", baseRef, headRef, err, strings.TrimSpace(stderr.String()))
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return "", fmt.Errorf("%w (stderr: %s)", err, msg)
+		}
+		return "", fmt.Errorf("commit %q not found in local repository history", ref)
+	}
+	sha := strings.TrimSpace(stdout.String())
+	if sha == "" {
+		return "", fmt.Errorf("commit %q resolved to empty SHA", ref)
+	}
+	return sha, nil
+}
+
+func gitResolveMergeBase(ctx context.Context, absRepoDir string, baseSHA string, headSHA string) (effectiveBase string, warning string, err error) {
+	cmd := gitCommand(ctx, absRepoDir, "merge-base", baseSHA, headSHA)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	runErr := cmd.Run()
+	if runErr == nil {
+		mb := strings.TrimSpace(stdout.String())
+		if mb != "" {
+			return mb, "", nil
+		}
 	}
 
-	raw := stdout.Bytes()
+	var exitErr *exec.ExitError
+	if errors.As(runErr, &exitErr) && exitErr.ExitCode() == 1 && strings.TrimSpace(stdout.String()) == "" && strings.TrimSpace(stderr.String()) == "" {
+		return baseSHA, "Git history had no common merge-base between base and head commits (likely a shallow checkout); diffed directly against base SHA. Use fetch-depth: 0 to avoid noise when the base branch moves ahead.", nil
+	}
+
+	return "", "", fmt.Errorf("git merge-base %s %s: %w (stderr: %s)", baseSHA, headSHA, runErr, strings.TrimSpace(stderr.String()))
+}
+
+func gitDiffRaw(ctx context.Context, absRepoDir string, baseSHA string, headSHA string) ([]gitRawDiffEntry, error) {
+	cmd := gitCommand(ctx, absRepoDir, "diff", "--raw", "-z", "--no-abbrev", "--no-color", "--no-renames", "--no-ext-diff", "--no-textconv", baseSHA, headSHA, "--")
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("git diff %s..%s: %w (stderr: %s)", baseSHA, headSHA, err, strings.TrimSpace(stderr.String()))
+	}
+
+	return parseGitDiffRawZ(stdout.Bytes())
+}
+
+func parseGitDiffRawZ(raw []byte) ([]gitRawDiffEntry, error) {
 	if len(raw) == 0 {
 		return nil, nil
 	}
 
 	tokens := bytes.Split(raw, []byte{0})
-	var entries []gitDiffEntry
+	var entries []gitRawDiffEntry
 	for i := 0; i < len(tokens); {
-		status := string(tokens[i])
-		if status == "" {
+		meta := string(tokens[i])
+		if meta == "" {
 			i++
 			continue
 		}
-		if (strings.HasPrefix(status, "R") || strings.HasPrefix(status, "C")) && i+2 < len(tokens) {
-			entries = append(entries, gitDiffEntry{
-				status:  status,
-				oldPath: string(tokens[i+1]),
-				path:    string(tokens[i+2]),
-			})
-			i += 3
-			continue
+		if i+1 >= len(tokens) {
+			return nil, fmt.Errorf("malformed git diff --raw -z record: missing path after %q", meta)
 		}
-		if i+1 < len(tokens) {
-			entries = append(entries, gitDiffEntry{
-				status: status,
-				path:   string(tokens[i+1]),
-			})
-			i += 2
-			continue
+		filePath := string(tokens[i+1])
+		i += 2
+
+		if !strings.HasPrefix(meta, ":") {
+			return nil, fmt.Errorf("malformed git diff --raw -z metadata %q", meta)
 		}
-		break
+		fields := strings.Fields(strings.TrimPrefix(meta, ":"))
+		if len(fields) < 5 {
+			return nil, fmt.Errorf("malformed git diff --raw -z metadata %q", meta)
+		}
+		entries = append(entries, gitRawDiffEntry{
+			oldMode: fields[0],
+			newMode: fields[1],
+			oldHash: fields[2],
+			newHash: fields[3],
+			status:  fields[4],
+			path:    filePath,
+		})
 	}
 	return entries, nil
 }
 
-func gitShowFile(ctx context.Context, repoDir string, ref string, filePath string) ([]byte, error) {
-	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", repoDir, "show", ref+":"+filePath)
+func gitCatFileBlob(ctx context.Context, absRepoDir string, blobHash string) ([]byte, error) {
+	cmd := gitCommand(ctx, absRepoDir, "cat-file", "blob", blobHash)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		return nil, fmt.Errorf("git show %s:%s: %w (stderr: %s)", ref, filePath, err, strings.TrimSpace(stderr.String()))
+		return nil, fmt.Errorf("git cat-file blob %s: %w (stderr: %s)", blobHash, err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
 }
@@ -513,11 +605,12 @@ func uniqueSortedStrings(values []string) []string {
 	return sortedKeys(seen)
 }
 
-func nearestDirMatch[T any](dir string, byDir map[string]T) (T, bool) {
+func nearestDirMatchSlice[T any](dir string, byDir map[string][]T) []T {
 	current := path.Clean(dir)
+	var matches []T
 	for {
 		if v, ok := byDir[current]; ok {
-			return v, true
+			matches = append(matches, v...)
 		}
 		if current == "." || current == "/" {
 			break
@@ -528,6 +621,9 @@ func nearestDirMatch[T any](dir string, byDir map[string]T) (T, bool) {
 		}
 		current = next
 	}
-	var zero T
-	return zero, false
+	return matches
+}
+
+func bytesTrimSpace(data []byte) []byte {
+	return []byte(strings.TrimSpace(string(data)))
 }
