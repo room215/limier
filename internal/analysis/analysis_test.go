@@ -464,6 +464,97 @@ func TestCompareRunsDetectsMissingProcessExec(t *testing.T) {
 	}
 }
 
+func TestCompareRunsPopulatesStructuredFindingFields(t *testing.T) {
+	t.Parallel()
+
+	baseline := runWithEvents(
+		collector.Event{
+			Kind:       collector.EventKindProcessExec,
+			Step:       "exercise",
+			Executable: "/bin/echo",
+			Argv:       []string{"echo", "a b"},
+			Command:    "echo a b",
+		},
+	)
+	candidate := runWithEvents(
+		// Same space-joined command string but distinct argv boundaries must be detected.
+		collector.Event{
+			Kind:       collector.EventKindProcessExec,
+			Step:       "exercise",
+			Executable: "/bin/echo",
+			Argv:       []string{"echo", "a", "b"},
+			Command:    "echo a b",
+		},
+		networkEvent("exercise", "tcp", "198.51.100.42", 443, collector.NetworkScopeExternal, "node"),
+		fileEvent("exercise", "/root/.ssh/id_rsa", collector.FileAccessRead, collector.FileScopeSensitiveCredential, "node"),
+		fileEvent("exercise", "/etc/cron.d/backdoor", collector.FileAccessWrite, collector.FileScopeSystemPersistence, "node"),
+	)
+
+	findings := compareRuns(baseline, candidate, 0)
+
+	newExec := requireFinding(t, findings, "new_process_exec")
+	if newExec.Executable != "/bin/echo" || len(newExec.Argv) != 3 || newExec.Argv[1] != "a" || newExec.Argv[2] != "b" {
+		t.Fatalf("new_process_exec = %#v, want executable=/bin/echo and 3 argv tokens", newExec)
+	}
+
+	missingExec := requireFinding(t, findings, "missing_process_exec")
+	if missingExec.Executable != "/bin/echo" || len(missingExec.Argv) != 2 || missingExec.Argv[1] != "a b" {
+		t.Fatalf("missing_process_exec = %#v, want executable=/bin/echo and 2 argv tokens", missingExec)
+	}
+
+	netFinding := requireFinding(t, findings, "new_network_connect")
+	if netFinding.Scope != collector.NetworkScopeExternal || netFinding.Protocol != "tcp" || netFinding.Address != "198.51.100.42" || netFinding.Port != 443 || netFinding.Process != "node" {
+		t.Fatalf("new_network_connect = %#v, want structured external tcp 198.51.100.42:443 node", netFinding)
+	}
+
+	credFinding := requireFinding(t, findings, "new_sensitive_file_access")
+	if credFinding.Scope != collector.FileScopeSensitiveCredential || credFinding.Path != "/root/.ssh/id_rsa" || credFinding.Access != collector.FileAccessRead || credFinding.Process != "node" {
+		t.Fatalf("new_sensitive_file_access = %#v, want structured sensitive_credential read /root/.ssh/id_rsa node", credFinding)
+	}
+
+	writeFinding := requireFinding(t, findings, "new_file_write_outside_workspace")
+	if writeFinding.Scope != collector.FileScopeSystemPersistence || writeFinding.Path != "/etc/cron.d/backdoor" || writeFinding.Access != collector.FileAccessWrite || writeFinding.Process != "node" {
+		t.Fatalf("new_file_write_outside_workspace = %#v, want structured system_persistence_write write /etc/cron.d/backdoor node", writeFinding)
+	}
+}
+
+func TestCompareNetworkEventsUsesConsistentRepresentativeTuple(t *testing.T) {
+	t.Parallel()
+
+	findings := compareRuns(
+		runWithEvents(),
+		runWithEvents(
+			networkEvent("exercise", "tcp", "198.51.100.1", 443, collector.NetworkScopeExternal, "node"),
+			networkEvent("exercise", "tcp", "198.51.100.2", 443, collector.NetworkScopeExternal, "curl"),
+			networkEvent("exercise", "udp", "1.1.1.1", 53, collector.NetworkScopeDNS, "node"),
+			networkEvent("exercise", "tcp", "8.8.8.8", 53, collector.NetworkScopeDNS, "curl"),
+		),
+		0,
+	)
+
+	var extFinding, dnsFinding report.Finding
+	for _, f := range findings {
+		if f.Kind != "new_network_connect" {
+			continue
+		}
+		switch f.Scope {
+		case collector.NetworkScopeExternal:
+			extFinding = f
+		case collector.NetworkScopeDNS:
+			dnsFinding = f
+		}
+	}
+
+	// 198.51.100.1 was observed with node (not curl); Address and Process must come from one event.
+	if extFinding.Address != "198.51.100.1" || extFinding.Process != "node" || extFinding.Protocol != "tcp" {
+		t.Fatalf("external finding = %#v, want representative tuple (tcp, 198.51.100.1, node)", extFinding)
+	}
+	// 1.1.1.1 was observed over udp by node; Protocol, Address, and Process must match that single tuple.
+	if dnsFinding.Address != "1.1.1.1" || dnsFinding.Process != "node" || dnsFinding.Protocol != "udp" {
+		t.Fatalf("dns finding = %#v, want representative tuple (udp, 1.1.1.1, node)", dnsFinding)
+	}
+}
+
 func TestCompareRunsDetectsNewProcessExec(t *testing.T) {
 	t.Parallel()
 

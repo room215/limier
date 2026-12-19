@@ -54,6 +54,7 @@ type dependencyPlan struct {
 	Removals []depdiff.Removal
 	Warnings []string
 	Source   string
+	RepoDir  string
 	BaseSHA  string
 	HeadSHA  string
 }
@@ -208,6 +209,21 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 	}
 
 	cleanupStaleCIOutputs(paths, len(plan.Upgrades) > 1)
+
+	trustedRulesPath, rulesCleanup, err := resolveTrustedCIRules(ctx, options, &plan)
+	if err != nil {
+		var firstUpgrade dependencyUpgrade
+		if len(plan.Upgrades) > 0 {
+			firstUpgrade = plan.Upgrades[0]
+		}
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, firstUpgrade), paths, options.getEnv, true, false)
+		if finishErr != nil {
+			err = errors.Join(err, finishErr)
+		}
+		return &exitError{code: 2, err: err}
+	}
+	defer rulesCleanup()
+	options.rulesPath = trustedRulesPath
 
 	if len(plan.Upgrades) == 1 && len(plan.Issues) == 0 {
 		return runSingleUpgradeCI(ctx, options, paths, prNumber, plan, plan.Upgrades[0])
@@ -627,7 +643,11 @@ func resolveDependencyPlan(ctx context.Context, options githubCIOptions, event g
 
 	if baseRef != "" {
 		repoDir := firstNonEmpty(options.repoDir, options.getEnv("LIMIER_CI_REPO"), ".")
-		return resolveGitDiffPlan(ctx, repoDir, baseRef, headRef, options.maxUpdates, prNumber)
+		if root, err := depdiff.ResolveRepoRoot(ctx, repoDir); err == nil {
+			repoDir = root
+		}
+		policyPaths, exactPolicyPaths := guardedPolicyPaths(repoDir, options)
+		return resolveGitDiffPlan(ctx, repoDir, baseRef, headRef, options.maxUpdates, prNumber, policyPaths, exactPolicyPaths)
 	}
 
 	// Non-PR context (for example push, merge_group, or workflow_dispatch without overrides or --base-ref).
@@ -660,8 +680,11 @@ func resolveSingleOverrideUpgrade(rawEcosystem string, rawPackage string, curren
 	}, ciStatus{}, true, nil
 }
 
-func resolveGitDiffPlan(ctx context.Context, repoDir string, baseRef string, headRef string, maxUpdates int, prNumber int) (dependencyPlan, ciStatus, bool, error) {
-	diffResult, err := depdiff.ExtractGit(ctx, repoDir, baseRef, headRef)
+func resolveGitDiffPlan(ctx context.Context, repoDir string, baseRef string, headRef string, maxUpdates int, prNumber int, policyPaths []string, exactPolicyPaths []string) (dependencyPlan, ciStatus, bool, error) {
+	diffResult, err := depdiff.ExtractGitWithOptions(ctx, repoDir, baseRef, headRef, depdiff.ExtractOptions{
+		PolicyPaths:      policyPaths,
+		ExactPolicyPaths: exactPolicyPaths,
+	})
 	if err != nil {
 		msg := fmt.Sprintf("Failed to inspect dependency changes in git diff (%s..%s): %v. Ensure both base and head commits are present in the checkout (for example fetch-depth: 0).", baseRef, headRef, err)
 		return dependencyPlan{}, skippedStatus("rerun", verdict.RecommendationRerun, msg, prNumber), false, errors.New(msg)
@@ -669,6 +692,7 @@ func resolveGitDiffPlan(ctx context.Context, repoDir string, baseRef string, hea
 
 	plan := dependencyPlan{
 		Source:   "git_diff",
+		RepoDir:  repoDir,
 		Removals: diffResult.Removals,
 		Warnings: diffResult.Warnings,
 		BaseSHA:  diffResult.BaseSHA,
@@ -760,6 +784,288 @@ func hasCustomFixtureOrScenario(options githubCIOptions) bool {
 		return trimmed != "" && !strings.HasPrefix(strings.ToLower(trimmed), "preset:")
 	}
 	return isCustom(options.fixturePath) || isCustom(options.scenarioPath)
+}
+
+func guardedPolicyPaths(repoDir string, options githubCIOptions) ([]string, []string) {
+	seenPolicy := map[string]struct{}{}
+	seenExact := map[string]struct{}{}
+	var policyOut []string
+	var exactOut []string
+
+	inputs := []struct {
+		raw       string
+		allowRoot bool
+	}{
+		{raw: options.rulesPath, allowRoot: false},
+		{raw: options.scenarioPath, allowRoot: false},
+		{raw: options.fixturePath, allowRoot: true},
+	}
+
+	for _, in := range inputs {
+		policies, exacts := resolveGuardedRepoPaths(repoDir, in.raw, in.allowRoot)
+		for _, rel := range policies {
+			if _, ok := seenPolicy[rel]; ok {
+				continue
+			}
+			seenPolicy[rel] = struct{}{}
+			policyOut = append(policyOut, rel)
+		}
+		for _, exact := range exacts {
+			if _, ok := seenExact[exact]; ok {
+				continue
+			}
+			seenExact[exact] = struct{}{}
+			exactOut = append(exactOut, exact)
+		}
+	}
+	return policyOut, exactOut
+}
+
+func resolveGuardedRepoPaths(repoDir string, rawPath string, allowRoot bool) ([]string, []string) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "preset:") {
+		return nil, nil
+	}
+	if strings.TrimSpace(repoDir) == "" {
+		repoDir = "."
+	}
+	absRepo, err := filepath.Abs(repoDir)
+	if err != nil {
+		return nil, nil
+	}
+	absTarget, err := filepath.Abs(trimmed)
+	if err != nil {
+		return nil, nil
+	}
+	evalRepo := resolveExistingPath(absRepo)
+
+	var policyOut []string
+	var exactOut []string
+	seenPolicy := map[string]struct{}{}
+	seenExact := map[string]struct{}{}
+
+	addExact := func(slashPath string) {
+		if slashPath == "" || slashPath == "." {
+			return
+		}
+		if _, ok := seenExact[slashPath]; ok {
+			return
+		}
+		seenExact[slashPath] = struct{}{}
+		exactOut = append(exactOut, slashPath)
+	}
+
+	addPolicyRel := func(rel string) {
+		if rel == "" || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return
+		}
+		if rel == "." && !allowRoot {
+			return
+		}
+		slashRel := filepath.ToSlash(rel)
+		if _, ok := seenPolicy[slashRel]; !ok {
+			seenPolicy[slashRel] = struct{}{}
+			policyOut = append(policyOut, slashRel)
+		}
+		if slashRel == "." {
+			return
+		}
+		// Record every strict ancestor path as an exact-match policy guard.
+		// Normal directories never appear in git diff, so exact ancestor matches
+		// catch symlink or submodule retargeting without flagging sibling files.
+		parts := strings.Split(slashRel, "/")
+		for i := 1; i < len(parts); i++ {
+			addExact(strings.Join(parts[:i], "/"))
+		}
+	}
+
+	addIfWithin := func(root string, target string) (string, bool) {
+		rel, err := filepath.Rel(root, target)
+		if err != nil {
+			return "", false
+		}
+		if rel == "" || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return "", false
+		}
+		if rel == "." && !allowRoot {
+			return "", false
+		}
+		addPolicyRel(rel)
+		return filepath.ToSlash(rel), true
+	}
+
+	rawRel, foundRaw := addIfWithin(absRepo, absTarget)
+	if !foundRaw {
+		// Handle symlinked OS temp/workspace prefixes (for example /var -> /private/var
+		// on macOS) without expanding symlinks that live inside the repository itself.
+		if matchedRel, ok := relativePathViaCanonicalRepoRoot(evalRepo, absTarget, allowRoot); ok {
+			addPolicyRel(matchedRel)
+			rawRel = matchedRel
+			foundRaw = true
+		}
+	}
+
+	// Walk intermediate symlinks inside the repository so chained symlink ancestors
+	// (for example a -> mid, mid/b -> target) are all guarded.
+	if foundRaw && rawRel != "." {
+		walkInRepoSymlinkAncestors(evalRepo, rawRel, addPolicyRel, 0)
+	}
+
+	evalTarget := resolveExistingPath(absTarget)
+	addIfWithin(evalRepo, evalTarget)
+
+	return policyOut, exactOut
+}
+
+func relativePathViaCanonicalRepoRoot(evalRepo string, absTarget string, allowRoot bool) (string, bool) {
+	current := filepath.Clean(absTarget)
+	for {
+		if resolveExistingPath(current) == evalRepo {
+			rel, err := filepath.Rel(current, absTarget)
+			if err != nil {
+				return "", false
+			}
+			if rel == "" || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+				return "", false
+			}
+			if rel == "." && !allowRoot {
+				return "", false
+			}
+			return filepath.ToSlash(rel), true
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return "", false
+		}
+		current = parent
+	}
+}
+
+func walkInRepoSymlinkAncestors(evalRepo string, slashRel string, addPolicyRel func(string), depth int) {
+	if depth >= 16 || slashRel == "" || slashRel == "." {
+		return
+	}
+	parts := strings.Split(slashRel, "/")
+	for i := 0; i < len(parts); i++ {
+		prefixAbs := filepath.Join(evalRepo, filepath.FromSlash(strings.Join(parts[:i+1], "/")))
+		info, err := os.Lstat(prefixAbs)
+		if err != nil {
+			return
+		}
+		if info.Mode()&os.ModeSymlink == 0 {
+			continue
+		}
+		linkTarget, err := os.Readlink(prefixAbs)
+		if err != nil {
+			return
+		}
+		resolvedPrefix := linkTarget
+		if !filepath.IsAbs(resolvedPrefix) {
+			resolvedPrefix = filepath.Join(filepath.Dir(prefixAbs), resolvedPrefix)
+		}
+		resolvedPrefix = filepath.Clean(resolvedPrefix)
+		candidate := resolvedPrefix
+		if i+1 < len(parts) {
+			candidate = filepath.Join(resolvedPrefix, filepath.FromSlash(strings.Join(parts[i+1:], "/")))
+		}
+		rel, err := filepath.Rel(evalRepo, candidate)
+		if err != nil || rel == "" || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+			return
+		}
+		addPolicyRel(rel)
+		if rel != "." {
+			walkInRepoSymlinkAncestors(evalRepo, filepath.ToSlash(rel), addPolicyRel, depth+1)
+		}
+		return
+	}
+}
+
+func resolveExistingPath(target string) string {
+	cleaned := filepath.Clean(target)
+	current := cleaned
+	var missing []string
+	for {
+		resolved, err := filepath.EvalSymlinks(current)
+		if err == nil {
+			for i := len(missing) - 1; i >= 0; i-- {
+				resolved = filepath.Join(resolved, missing[i])
+			}
+			return filepath.Clean(resolved)
+		}
+		if !os.IsNotExist(err) {
+			return cleaned
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return cleaned
+		}
+		missing = append(missing, filepath.Base(current))
+		current = parent
+	}
+}
+
+func resolveTrustedCIRules(ctx context.Context, options githubCIOptions, plan *dependencyPlan) (string, func(), error) {
+	noop := func() {}
+	trimmed := strings.TrimSpace(options.rulesPath)
+	if trimmed == "" || strings.HasPrefix(strings.ToLower(trimmed), "preset:") {
+		return options.rulesPath, noop, nil
+	}
+	if plan == nil || plan.Source != "git_diff" || strings.TrimSpace(plan.BaseSHA) == "" {
+		return options.rulesPath, noop, nil
+	}
+
+	relPaths, _ := resolveGuardedRepoPaths(plan.RepoDir, trimmed, false)
+	if len(relPaths) == 0 {
+		// Rules path lives outside the repository checkout (e.g. runner-provided org policy).
+		return options.rulesPath, noop, nil
+	}
+
+	relPath := relPaths[0]
+	data, exists, err := depdiff.ReadGitRegularFile(ctx, plan.RepoDir, plan.BaseSHA, relPath)
+	if err != nil {
+		return "", noop, fmt.Errorf("load trusted rules %q from base commit %s: %w", relPath, shortSHA(plan.BaseSHA), err)
+	}
+	if !exists {
+		warn := fmt.Sprintf("Configured rules file %q does not exist at base commit %s; using preset:default instead of PR checkout rules.", relPath, shortSHA(plan.BaseSHA))
+		plan.Warnings = append(plan.Warnings, warn)
+		issue := fmt.Sprintf("configured rules file %q does not exist at base commit %s and requires manual review", relPath, shortSHA(plan.BaseSHA))
+		hasPolicyIssue := false
+		for _, existing := range plan.Issues {
+			if strings.Contains(existing, relPath) {
+				hasPolicyIssue = true
+				break
+			}
+		}
+		if !hasPolicyIssue {
+			plan.Issues = append(plan.Issues, issue)
+		}
+		return "preset:default", noop, nil
+	}
+
+	tmpFile, err := os.CreateTemp("", "limier-base-rules-*.yml")
+	if err != nil {
+		return "", noop, fmt.Errorf("materialize trusted base rules %q: %w", relPath, err)
+	}
+	tmpPath := tmpFile.Name()
+	if _, err := tmpFile.Write(data); err != nil {
+		_ = tmpFile.Close()
+		_ = os.Remove(tmpPath)
+		return "", noop, fmt.Errorf("write trusted base rules %q: %w", tmpPath, err)
+	}
+	if err := tmpFile.Close(); err != nil {
+		_ = os.Remove(tmpPath)
+		return "", noop, fmt.Errorf("close trusted base rules %q: %w", tmpPath, err)
+	}
+
+	return tmpPath, func() { _ = os.Remove(tmpPath) }, nil
+}
+
+func shortSHA(sha string) string {
+	trimmed := strings.TrimSpace(sha)
+	if len(trimmed) > 12 {
+		return trimmed[:12]
+	}
+	return trimmed
 }
 
 func distinctEcosystemCount(upgrades []dependencyUpgrade) int {

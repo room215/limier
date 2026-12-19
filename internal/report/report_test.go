@@ -38,6 +38,9 @@ func TestWriteJSONUsesLimierVersionField(t *testing.T) {
 	}
 
 	contents := string(data)
+	if !strings.Contains(contents, `"schema_version": 1`) {
+		t.Fatalf("report JSON = %q, want schema_version field", contents)
+	}
 	if !strings.Contains(contents, `"limier_version": "1.2.3"`) {
 		t.Fatalf("report JSON = %q, want limier_version field", contents)
 	}

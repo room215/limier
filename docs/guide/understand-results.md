@@ -6,7 +6,7 @@ Limier produces a few different outputs on purpose. Each one serves a different 
 
 After `limier run`, you will usually have:
 
-- `report.json`: the full structured result
+- `report.json`: the full structured result (`schema_version: 1`, with typed `findings[]` attributes such as `scope`, `executable`, `argv`, `process`, `path`, `access`, `protocol`, `address`, and `port`)
 - `summary.md`: a short human-readable summary
 - `evidence/`: raw stdout, stderr, and event evidence for each run and step
 

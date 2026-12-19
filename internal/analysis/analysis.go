@@ -309,22 +309,29 @@ func matches(rule rules.Rule, finding report.Finding) bool {
 }
 
 type execEventKey struct {
-	Step    string
-	Command string
+	Step       string
+	Executable string
+	ArgvKey    string
+	Command    string
+}
+
+type execObservation struct {
+	Count int
+	Argv  []string
 }
 
 func compareExecEvents(baseline report.Run, candidate report.Run, existingFindings int) []report.Finding {
-	baselineCounts := countExecEvents(baseline.Events)
-	candidateCounts := countExecEvents(candidate.Events)
+	baselineObs := countExecEvents(baseline.Events)
+	candidateObs := countExecEvents(candidate.Events)
 	stepPhases := stepPhases(baseline, candidate)
 
-	keys := make([]execEventKey, 0, len(baselineCounts)+len(candidateCounts))
+	keys := make([]execEventKey, 0, len(baselineObs)+len(candidateObs))
 	seen := map[execEventKey]struct{}{}
-	for key := range baselineCounts {
+	for key := range baselineObs {
 		seen[key] = struct{}{}
 		keys = append(keys, key)
 	}
-	for key := range candidateCounts {
+	for key := range candidateObs {
 		if _, ok := seen[key]; ok {
 			continue
 		}
@@ -335,13 +342,34 @@ func compareExecEvents(baseline report.Run, candidate report.Run, existingFindin
 		if keys[i].Step != keys[j].Step {
 			return keys[i].Step < keys[j].Step
 		}
-		return keys[i].Command < keys[j].Command
+		if keys[i].Command != keys[j].Command {
+			return keys[i].Command < keys[j].Command
+		}
+		if keys[i].Executable != keys[j].Executable {
+			return keys[i].Executable < keys[j].Executable
+		}
+		return keys[i].ArgvKey < keys[j].ArgvKey
 	})
 
 	findings := make([]report.Finding, 0, len(keys))
 	for _, key := range keys {
-		baselineCount := baselineCounts[key]
-		candidateCount := candidateCounts[key]
+		baseObs := baselineObs[key]
+		candObs := candidateObs[key]
+		baselineCount := 0
+		if baseObs != nil {
+			baselineCount = baseObs.Count
+		}
+		candidateCount := 0
+		if candObs != nil {
+			candidateCount = candObs.Count
+		}
+
+		var argv []string
+		if candObs != nil && len(candObs.Argv) > 0 {
+			argv = cloneStrings(candObs.Argv)
+		} else if baseObs != nil && len(baseObs.Argv) > 0 {
+			argv = cloneStrings(baseObs.Argv)
+		}
 
 		switch {
 		case baselineCount == 0 && candidateCount > 0:
@@ -350,6 +378,8 @@ func compareExecEvents(baseline report.Run, candidate report.Run, existingFindin
 				Kind:           "new_process_exec",
 				Step:           key.Step,
 				Phase:          stepPhases[key.Step],
+				Executable:     key.Executable,
+				Argv:           argv,
 				Message:        fmt.Sprintf("candidate executed a new process during step %q: %s", key.Step, key.Command),
 				BaselineValue:  fmt.Sprintf("%d", baselineCount),
 				CandidateValue: fmt.Sprintf("%d", candidateCount),
@@ -361,6 +391,8 @@ func compareExecEvents(baseline report.Run, candidate report.Run, existingFindin
 				Kind:           "missing_process_exec",
 				Step:           key.Step,
 				Phase:          stepPhases[key.Step],
+				Executable:     key.Executable,
+				Argv:           argv,
 				Message:        fmt.Sprintf("candidate no longer executed a process during step %q: %s", key.Step, key.Command),
 				BaselineValue:  fmt.Sprintf("%d", baselineCount),
 				CandidateValue: fmt.Sprintf("%d", candidateCount),
@@ -372,6 +404,8 @@ func compareExecEvents(baseline report.Run, candidate report.Run, existingFindin
 				Kind:           "process_exec_count_changed",
 				Step:           key.Step,
 				Phase:          stepPhases[key.Step],
+				Executable:     key.Executable,
+				Argv:           argv,
 				Message:        fmt.Sprintf("process execution count changed during step %q: %s", key.Step, key.Command),
 				BaselineValue:  fmt.Sprintf("%d", baselineCount),
 				CandidateValue: fmt.Sprintf("%d", candidateCount),
@@ -383,19 +417,50 @@ func compareExecEvents(baseline report.Run, candidate report.Run, existingFindin
 	return findings
 }
 
-func countExecEvents(events []collector.Event) map[execEventKey]int {
-	counts := map[execEventKey]int{}
+func countExecEvents(events []collector.Event) map[execEventKey]*execObservation {
+	counts := map[execEventKey]*execObservation{}
 	for _, event := range events {
 		if event.Kind != collector.EventKindProcessExec {
 			continue
 		}
-		counts[execEventKey{
-			Step:    event.Step,
-			Command: event.Command,
-		}]++
+		key, argv := normalizeExecEvent(event)
+		obs, ok := counts[key]
+		if !ok {
+			obs = &execObservation{Argv: argv}
+			counts[key] = obs
+		}
+		obs.Count++
 	}
 
 	return counts
+}
+
+func normalizeExecEvent(event collector.Event) (execEventKey, []string) {
+	execPath := strings.TrimSpace(event.Executable)
+	argv := cloneStrings(event.Argv)
+	cmd := event.Command
+	if cmd == "" && len(argv) > 0 {
+		cmd = strings.Join(argv, " ")
+	}
+	argvKey := ""
+	if len(argv) > 0 {
+		argvKey = strings.Join(argv, "\x00")
+	}
+	return execEventKey{
+		Step:       event.Step,
+		Executable: execPath,
+		ArgvKey:    argvKey,
+		Command:    cmd,
+	}, argv
+}
+
+func cloneStrings(values []string) []string {
+	if len(values) == 0 {
+		return nil
+	}
+	out := make([]string, len(values))
+	copy(out, values)
+	return out
 }
 
 type networkEventKey struct {
@@ -406,10 +471,17 @@ type networkEventKey struct {
 	Address  string
 }
 
+type networkConnTuple struct {
+	Protocol string
+	Address  string
+	Process  string
+}
+
 type networkObservation struct {
-	Addresses map[string]struct{}
-	Processes map[string]struct{}
-	Protocols map[string]struct{}
+	Addresses   map[string]struct{}
+	Processes   map[string]struct{}
+	Protocols   map[string]struct{}
+	Connections map[networkConnTuple]struct{}
 }
 
 func normalizeNetworkEvent(event collector.Event) (networkEventKey, string, string, string, bool) {
@@ -478,9 +550,10 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 		obs, exists := candidateObs[key]
 		if !exists {
 			obs = &networkObservation{
-				Addresses: map[string]struct{}{},
-				Processes: map[string]struct{}{},
-				Protocols: map[string]struct{}{},
+				Addresses:   map[string]struct{}{},
+				Processes:   map[string]struct{}{},
+				Protocols:   map[string]struct{}{},
+				Connections: map[networkConnTuple]struct{}{},
 			}
 			candidateObs[key] = obs
 		}
@@ -493,6 +566,11 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 		if proto != "" {
 			obs.Protocols[proto] = struct{}{}
 		}
+		obs.Connections[networkConnTuple{
+			Protocol: proto,
+			Address:  addr,
+			Process:  process,
+		}] = struct{}{}
 	}
 
 	var newKeys []networkEventKey
@@ -553,11 +631,36 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 			candidateValue = summarizeValues(endpoints, 3)
 		}
 
+		primaryProtocol := protoLabel
+		primaryAddress := key.Address
+		primaryProcess := ""
+		if rep, ok := selectRepresentativeNetworkConn(obs.Connections); ok {
+			if rep.Protocol != "" {
+				primaryProtocol = rep.Protocol
+			}
+			if primaryAddress == "" {
+				primaryAddress = rep.Address
+			}
+			primaryProcess = rep.Process
+		} else {
+			if primaryAddress == "" && len(addresses) > 0 {
+				primaryAddress = addresses[0]
+			}
+			if len(processes) > 0 {
+				primaryProcess = processes[0]
+			}
+		}
+
 		findings = append(findings, report.Finding{
 			ID:             nextFindingID(existingFindings + len(findings)),
 			Kind:           "new_network_connect",
 			Step:           key.Step,
 			Phase:          stepPhases[key.Step],
+			Scope:          key.Scope,
+			Process:        primaryProcess,
+			Protocol:       primaryProtocol,
+			Address:        primaryAddress,
+			Port:           key.Port,
 			Message:        fmt.Sprintf("candidate opened a new outbound network connection during step %q: %s (%s)", key.Step, target, strings.Join(meta, ", ")),
 			BaselineValue:  "none",
 			CandidateValue: candidateValue,
@@ -566,6 +669,32 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 	}
 
 	return findings
+}
+
+func selectRepresentativeNetworkConn(conns map[networkConnTuple]struct{}) (networkConnTuple, bool) {
+	if len(conns) == 0 {
+		return networkConnTuple{}, false
+	}
+	list := make([]networkConnTuple, 0, len(conns))
+	for conn := range conns {
+		list = append(list, conn)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if (list[i].Address == "") != (list[j].Address == "") {
+			return list[i].Address != ""
+		}
+		if (list[i].Process == "") != (list[j].Process == "") {
+			return list[i].Process != ""
+		}
+		if list[i].Address != list[j].Address {
+			return list[i].Address < list[j].Address
+		}
+		if list[i].Process != list[j].Process {
+			return list[i].Process < list[j].Process
+		}
+		return list[i].Protocol < list[j].Protocol
+	})
+	return list[0], true
 }
 
 type fileEventKey struct {
@@ -680,11 +809,20 @@ func compareFileAccessEvents(baseline report.Run, candidate report.Run, existing
 			verb = "wrote outside workspace"
 		}
 
+		primaryProcess := ""
+		if len(processes) > 0 {
+			primaryProcess = processes[0]
+		}
+
 		findings = append(findings, report.Finding{
 			ID:             nextFindingID(existingFindings + len(findings)),
 			Kind:           kind,
 			Step:           key.Step,
 			Phase:          stepPhases[key.Step],
+			Scope:          key.Scope,
+			Process:        primaryProcess,
+			Path:           key.Path,
+			Access:         key.Access,
 			Message:        fmt.Sprintf("candidate %s during step %q: %s %s (%s)", verb, key.Step, key.Access, key.Path, strings.Join(meta, ", ")),
 			BaselineValue:  "none",
 			CandidateValue: fmt.Sprintf("%s %s", key.Access, key.Path),
@@ -841,6 +979,17 @@ func signature(run report.Run) string {
 				Step:    key.Step,
 				Command: fmt.Sprintf("%s|%s|%s", key.Access, key.Path, key.Scope),
 			}] = 1
+		case collector.EventKindProcessExec:
+			key, _ := normalizeExecEvent(event)
+			sigCmd := key.Command
+			if key.Executable != "" || key.ArgvKey != "" {
+				sigCmd = fmt.Sprintf("%s|%s|%s", key.Executable, key.ArgvKey, key.Command)
+			}
+			eventCounts[eventKey{
+				Kind:    event.Kind,
+				Step:    key.Step,
+				Command: sigCmd,
+			}]++
 		default:
 			eventCounts[eventKey{
 				Kind:    event.Kind,

@@ -38,6 +38,7 @@ type Event struct {
 	Kind       string    `json:"kind"`
 	Step       string    `json:"step,omitempty"`
 	Executable string    `json:"executable,omitempty"`
+	Argv       []string  `json:"argv,omitempty"`
 	Command    string    `json:"command,omitempty"`
 	Process    string    `json:"process,omitempty"`
 	Protocol   string    `json:"protocol,omitempty"`

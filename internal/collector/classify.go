@@ -90,6 +90,391 @@ func isMetadataEndpoint(addr netip.Addr, port int) bool {
 	return addr == azureWireServerAddr && port != 53
 }
 
+// FileDirHint identifies a security-relevant base directory observed in the
+// kernel for relative open paths (e.g. chdir("/root/.ssh") + open("id_rsa")).
+type FileDirHint uint64
+
+const (
+	FileDirHintNone FileDirHint = iota
+	FileDirHintRoot
+	FileDirHintEtc
+	FileDirHintEtcSSH
+	FileDirHintEtcCronD
+	FileDirHintEtcSudoersD
+	FileDirHintVarSpoolCron
+	FileDirHintRunSecrets
+	FileDirHintRootHome
+	FileDirHintRootSSH
+	FileDirHintRootAWS
+	FileDirHintRootAzure
+	FileDirHintRootKube
+	FileDirHintRootGnuPG
+	FileDirHintRootGCloud
+	FileDirHintRootGH
+	FileDirHintBin
+	FileDirHintSbin
+	FileDirHintUsrBin
+	FileDirHintUsrSbin
+	FileDirHintUsrLocalBin
+	FileDirHintUsrLocalSbin
+	FileDirHintOpt
+	FileDirHintProcSelf
+	FileDirHintSSH
+	FileDirHintAWS
+	FileDirHintAzure
+	FileDirHintKube
+	FileDirHintGnuPG
+	FileDirHintGCloud
+	FileDirHintGH
+)
+
+type fileDirHintRule struct {
+	Hint          FileDirHint
+	Base          string
+	D0            string
+	D1            string
+	D2            string
+	D1IsRoot      bool
+	D2IsRoot      bool
+	D3IsRoot      bool
+	IsRoot        bool
+	SensitiveRead bool
+}
+
+// Single source of truth for file classification and kernel BPF pre-filtering.
+// Both ClassifyFileAccess and buildFileAccessProbes read from these tables so
+// kernel capture and Go classification cannot drift.
+var (
+	sensitiveCredentialSegments = []string{
+		".ssh",
+		".aws",
+		".azure",
+		".kube",
+		".gnupg",
+	}
+
+	sensitiveCredentialSubpathPrefixes = []string{
+		".config/gcloud",
+		".config/gh/hosts.yml",
+		".docker/config.json",
+		".cargo/credentials",
+		".cargo/credentials.toml",
+		".terraform.d/credentials.tfrc.json",
+		".gem/credentials",
+		".m2/settings.xml",
+		".gradle/gradle.properties",
+		".nuget/NuGet.Config",
+	}
+
+	sensitiveCredentialAbsoluteExact = []string{
+		"/usr/local/cargo/credentials",
+		"/usr/local/cargo/credentials.toml",
+		"/etc/shadow",
+		"/etc/gshadow",
+		"/etc/sudoers",
+	}
+
+	sensitiveCredentialAbsolutePrefixes = []string{
+		"/run/secrets",
+		"/var/run/secrets",
+		"/etc/sudoers.d",
+	}
+
+	sensitiveCredentialOutsideWorkspaceBasenames = []string{
+		".npmrc",
+		".pypirc",
+		".netrc",
+		".git-credentials",
+		".yarnrc.yml",
+		".pnpmrc",
+		".vault-token",
+		".pgpass",
+		".my.cnf",
+	}
+
+	sensitiveCredentialAlwaysBasenames = []string{
+		".bash_history",
+		".zsh_history",
+	}
+
+	systemPersistencePrefixes = []string{
+		"/etc",
+		"/bin",
+		"/sbin",
+		"/usr/bin",
+		"/usr/sbin",
+		"/usr/local/bin",
+		"/usr/local/sbin",
+		"/lib",
+		"/lib64",
+		"/usr/lib",
+		"/usr/local/lib",
+		"/boot",
+		"/var/spool/cron",
+		"/usr/local/cargo/bin",
+	}
+
+	homePersistenceBasenames = []string{
+		".bashrc",
+		".bash_profile",
+		".bash_login",
+		".bash_logout",
+		".profile",
+		".zshrc",
+		".zprofile",
+		".zshenv",
+		".zlogin",
+		".gitconfig",
+	}
+
+	homePersistenceSubpaths = []string{
+		".local/bin",
+		".cargo/bin",
+		".cargo/config",
+		".cargo/config.toml",
+		".config/systemd/user",
+		".config/autostart",
+		".config/git",
+	}
+
+	sensitiveSystemExactPaths = []string{
+		"/etc/passwd",
+		"/etc/crontab",
+	}
+
+	sensitiveSystemPrefixes = []string{
+		"/etc/ssh",
+		"/etc/cron.d",
+		"/etc/cron.daily",
+		"/etc/cron.hourly",
+		"/etc/cron.weekly",
+		"/etc/cron.monthly",
+		"/var/spool/cron",
+	}
+
+	outsideWorkspaceWriteAllowedPrefixes = []string{
+		"/dev",
+		"/tmp",
+		"/var/tmp",
+		"/proc/self/fd",
+		"/proc/self/attr",
+		"/proc/self/oom_score_adj",
+		"/proc/self/setgroups",
+		"/proc/self/uid_map",
+		"/proc/self/gid_map",
+		"/root/.npm",
+		"/root/.cache",
+	}
+
+	cargoHomeRoots = []string{
+		"/root/.cargo",
+		"/usr/local/cargo",
+	}
+
+	cargoCacheSubdirs = []string{
+		"registry",
+		"git",
+	}
+
+	cargoCacheFilePrefixes = []string{
+		".package-cache",
+		".global-cache",
+		"CACHEDIR.TAG",
+	}
+
+	fileDirHintRules = []fileDirHintRule{
+		{Hint: FileDirHintEtcSSH, Base: "/etc/ssh", D0: "ssh", D1: "etc", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintEtcCronD, Base: "/etc/cron.d", D0: "cron.d", D1: "etc", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintEtcSudoersD, Base: "/etc/sudoers.d", D0: "sudoers.d", D1: "etc", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintVarSpoolCron, Base: "/var/spool/cron", D0: "cron", D1: "spool", D2: "var", D3IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRunSecrets, Base: "/run/secrets", D0: "secrets", D1: "run", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintEtc, Base: "/etc", D0: "etc", D1IsRoot: true},
+		{Hint: FileDirHintRootSSH, Base: "/root/.ssh", D0: ".ssh", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootAWS, Base: "/root/.aws", D0: ".aws", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootAzure, Base: "/root/.azure", D0: ".azure", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootKube, Base: "/root/.kube", D0: ".kube", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootGnuPG, Base: "/root/.gnupg", D0: ".gnupg", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootGCloud, Base: "/root/.config/gcloud", D0: "gcloud", D1: ".config", D2: "root", D3IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootGH, Base: "/root/.config/gh", D0: "gh", D1: ".config", D2: "root", D3IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootHome, Base: "/root", D0: "root", D1IsRoot: true},
+		{Hint: FileDirHintUsrLocalBin, Base: "/usr/local/bin", D0: "bin", D1: "local", D2: "usr", D3IsRoot: true},
+		{Hint: FileDirHintUsrLocalSbin, Base: "/usr/local/sbin", D0: "sbin", D1: "local", D2: "usr", D3IsRoot: true},
+		{Hint: FileDirHintUsrBin, Base: "/usr/bin", D0: "bin", D1: "usr", D2IsRoot: true},
+		{Hint: FileDirHintUsrSbin, Base: "/usr/sbin", D0: "sbin", D1: "usr", D2IsRoot: true},
+		{Hint: FileDirHintBin, Base: "/bin", D0: "bin", D1IsRoot: true},
+		{Hint: FileDirHintSbin, Base: "/sbin", D0: "sbin", D1IsRoot: true},
+		{Hint: FileDirHintOpt, Base: "/opt", D0: "opt", D1IsRoot: true},
+		{Hint: FileDirHintSSH, Base: ".ssh", D0: ".ssh", SensitiveRead: true},
+		{Hint: FileDirHintAWS, Base: ".aws", D0: ".aws", SensitiveRead: true},
+		{Hint: FileDirHintAzure, Base: ".azure", D0: ".azure", SensitiveRead: true},
+		{Hint: FileDirHintKube, Base: ".kube", D0: ".kube", SensitiveRead: true},
+		{Hint: FileDirHintGnuPG, Base: ".gnupg", D0: ".gnupg", SensitiveRead: true},
+		{Hint: FileDirHintGCloud, Base: ".config/gcloud", D0: "gcloud", D1: ".config", SensitiveRead: true},
+		{Hint: FileDirHintGH, Base: ".config/gh", D0: "gh", D1: ".config", SensitiveRead: true},
+		{Hint: FileDirHintRoot, Base: "/", IsRoot: true},
+	}
+)
+
+type bpfFileFilterSpec struct {
+	// WriteSkipPrefixes are root-anchored prefixes safe to skip on raw writes in do_filp_open.
+	WriteSkipPrefixes []string
+	// AbsoluteReadPrefixes are absolute prefixes emitted on raw reads in do_filp_open.
+	AbsoluteReadPrefixes []string
+	// RootReadSkipPrefixes are benign cache sub-prefixes under /root/ skipped on raw reads.
+	RootReadSkipPrefixes []string
+	// ProcPIDReadEnabled emits /proc/<digit>... so /proc/<pid>/environ is captured for any PID.
+	ProcPIDReadEnabled bool
+	// RelativeDotPrefixes are dot-prefixed relative paths emitted by do_filp_open.
+	RelativeDotPrefixes []string
+	// SecurityOpenSensitiveBasenames are exact basenames (d0) emitted on read by security_file_open.
+	SecurityOpenSensitiveBasenames []string
+	// SecurityOpenSensitiveDirSegments are exact directory names (d0..d4) emitted on read by security_file_open.
+	SecurityOpenSensitiveDirSegments []string
+	// SecurityOpenSensitiveDirPrefixes are directory name prefixes emitted on read by security_file_open.
+	SecurityOpenSensitiveDirPrefixes []string
+	// DirHints maps CWD dentry chains to FileDirHint values for relative ENOENT opens in do_filp_open.
+	DirHints []fileDirHintRule
+}
+
+func defaultBPFFileFilterSpec() bpfFileFilterSpec {
+	writeSkip := []string{
+		"/dev/",
+		"/tmp/",
+		"/var/tmp/",
+		"/root/.npm/",
+		"/root/.cache/",
+	}
+	for _, root := range cargoHomeRoots {
+		for _, sub := range cargoCacheSubdirs {
+			writeSkip = append(writeSkip, root+"/"+sub+"/")
+		}
+		// Do not pre-filter top-level Cargo cache-file prefixes (e.g. .global-cache*)
+		// in BPF: a subdirectory like /usr/local/cargo/.global-cache-tools/tool is not
+		// exempt and must reach Go classification; top-level lockfiles are low-volume
+		// and dropped in ClassifyFileAccess.
+	}
+
+	absReads := []string{
+		"/etc/shadow",
+		"/etc/gshadow",
+		"/etc/passwd",
+		"/etc/sudoers",
+		"/etc/ssh",
+		"/etc/cron",
+		"/root/",
+		"/home/",
+		"/run/secrets",
+		"/var/run/secrets",
+		"/var/spool/cron",
+		"/proc/self/environ",
+		"/proc/thread-self/environ",
+		"/usr/local/cargo/credentials",
+	}
+
+	rootReadSkip := []string{
+		"/root/.npm/",
+		"/root/.cache/",
+	}
+	for _, sub := range cargoCacheSubdirs {
+		rootReadSkip = append(rootReadSkip, "/root/.cargo/"+sub+"/")
+	}
+
+	relDots := []string{".."}
+	relDotSeen := map[string]struct{}{"..": {}}
+	addRelDot := func(prefix string) {
+		if !strings.HasPrefix(prefix, ".") {
+			return
+		}
+		if _, ok := relDotSeen[prefix]; ok {
+			return
+		}
+		relDotSeen[prefix] = struct{}{}
+		relDots = append(relDots, prefix)
+	}
+	for _, seg := range sensitiveCredentialSegments {
+		addRelDot(seg)
+	}
+	for _, sub := range sensitiveCredentialSubpathPrefixes {
+		addRelDot(sub)
+	}
+	for _, base := range sensitiveCredentialOutsideWorkspaceBasenames {
+		addRelDot(base)
+	}
+	for _, base := range sensitiveCredentialAlwaysBasenames {
+		addRelDot(base)
+	}
+
+	basenames := []string{
+		"environ",
+		"passwd",
+		"shadow",
+		"gshadow",
+		"sudoers",
+		"crontab",
+		"hosts.yml",
+		"config.json",
+		"credentials",
+		"credentials.toml",
+		"credentials.tfrc.json",
+		"settings.xml",
+		"gradle.properties",
+		"NuGet.Config",
+	}
+	basenameSeen := map[string]struct{}{}
+	for _, b := range basenames {
+		basenameSeen[b] = struct{}{}
+	}
+	addBasename := func(b string) {
+		if _, ok := basenameSeen[b]; ok {
+			return
+		}
+		basenameSeen[b] = struct{}{}
+		basenames = append(basenames, b)
+	}
+	for _, b := range sensitiveCredentialOutsideWorkspaceBasenames {
+		addBasename(b)
+	}
+	for _, b := range sensitiveCredentialAlwaysBasenames {
+		addBasename(b)
+	}
+
+	dirSegments := append([]string(nil), sensitiveCredentialSegments...)
+	dirSegments = append(dirSegments, "gcloud", "gh", "secrets", "sudoers.d", "ssh")
+
+	return bpfFileFilterSpec{
+		WriteSkipPrefixes:                writeSkip,
+		AbsoluteReadPrefixes:             absReads,
+		RootReadSkipPrefixes:             rootReadSkip,
+		ProcPIDReadEnabled:               true,
+		RelativeDotPrefixes:              relDots,
+		SecurityOpenSensitiveBasenames:   basenames,
+		SecurityOpenSensitiveDirSegments: dirSegments,
+		SecurityOpenSensitiveDirPrefixes: []string{"cron"},
+		DirHints:                         fileDirHintRules,
+	}
+}
+
+// ResolveFileDirHint prepends the kernel-observed base directory for a relative
+// path when the raw open path was not absolute.
+func ResolveFileDirHint(rawPath string, hint FileDirHint) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") || hint == FileDirHintNone {
+		return trimmed
+	}
+	if hint == FileDirHintProcSelf {
+		return path.Clean(path.Join("/proc/self", trimmed))
+	}
+	for _, rule := range fileDirHintRules {
+		if rule.Hint == hint {
+			if rule.Base == "/" {
+				return path.Clean("/" + trimmed)
+			}
+			return path.Clean(path.Join(rule.Base, trimmed))
+		}
+	}
+	return trimmed
+}
+
 // ClassifyFileAccess normalizes an opened path and determines whether it is
 // a security-relevant sensitive path access or a write outside the workspace.
 func ClassifyFileAccess(rawPath string, flags uint64, workdir string) (cleanPath string, access string, scope string, keep bool) {
@@ -138,49 +523,46 @@ func ClassifyFileAccess(rawPath string, flags uint64, workdir string) (cleanPath
 }
 
 func isSensitiveCredentialPath(cleanPath string, inWorkspace bool) bool {
-	if hasPathSegment(cleanPath, ".ssh") ||
-		hasPathSegment(cleanPath, ".aws") ||
-		hasPathSegment(cleanPath, ".azure") ||
-		hasPathSegment(cleanPath, ".kube") ||
-		hasPathSegment(cleanPath, ".gnupg") {
-		return true
-	}
-
-	if strings.Contains(cleanPath, "/.config/gcloud") ||
-		cleanPath == ".config/gcloud" ||
-		strings.HasPrefix(cleanPath, ".config/gcloud/") {
-		return true
-	}
-
-	if strings.HasSuffix(cleanPath, "/.docker/config.json") || cleanPath == ".docker/config.json" {
-		return true
-	}
-
-	if strings.HasSuffix(cleanPath, "/.cargo/credentials") ||
-		strings.HasSuffix(cleanPath, "/.cargo/credentials.toml") ||
-		cleanPath == "/usr/local/cargo/credentials" ||
-		cleanPath == "/usr/local/cargo/credentials.toml" ||
-		cleanPath == ".cargo/credentials" ||
-		cleanPath == ".cargo/credentials.toml" {
-		return true
-	}
-
-	if !inWorkspace {
-		switch path.Base(cleanPath) {
-		case ".npmrc", ".pypirc", ".netrc", ".git-credentials":
+	for _, seg := range sensitiveCredentialSegments {
+		if hasPathSegment(cleanPath, seg) {
 			return true
 		}
 	}
 
-	if isPathWithin(cleanPath, "/run/secrets") || isPathWithin(cleanPath, "/var/run/secrets") {
-		return true
+	for _, sub := range sensitiveCredentialSubpathPrefixes {
+		if hasSubpath(cleanPath, sub) {
+			return true
+		}
 	}
 
-	switch cleanPath {
-	case "/etc/shadow", "/etc/gshadow", "/etc/sudoers":
-		return true
+	for _, exact := range sensitiveCredentialAbsoluteExact {
+		if cleanPath == exact {
+			return true
+		}
 	}
-	if isPathWithin(cleanPath, "/etc/sudoers.d") {
+
+	for _, prefix := range sensitiveCredentialAbsolutePrefixes {
+		if isPathWithin(cleanPath, prefix) {
+			return true
+		}
+	}
+
+	base := path.Base(cleanPath)
+	for _, b := range sensitiveCredentialAlwaysBasenames {
+		if base == b {
+			return true
+		}
+	}
+
+	if !inWorkspace {
+		for _, b := range sensitiveCredentialOutsideWorkspaceBasenames {
+			if base == b {
+				return true
+			}
+		}
+	}
+
+	if isSSHHostPrivateKeyPath(cleanPath) {
 		return true
 	}
 
@@ -191,31 +573,38 @@ func isSensitiveCredentialPath(cleanPath string, inWorkspace bool) bool {
 	return false
 }
 
+func isSSHHostPrivateKeyPath(cleanPath string) bool {
+	if !isPathWithin(cleanPath, "/etc/ssh") {
+		return false
+	}
+	base := path.Base(cleanPath)
+	return strings.HasPrefix(base, "ssh_host_") && strings.HasSuffix(base, "_key")
+}
+
 func isSystemPersistencePath(cleanPath string) bool {
-	for _, prefix := range []string{
-		"/etc",
-		"/bin",
-		"/sbin",
-		"/usr/bin",
-		"/usr/sbin",
-		"/usr/local/bin",
-		"/usr/local/sbin",
-		"/lib",
-		"/lib64",
-		"/usr/lib",
-		"/usr/local/lib",
-		"/boot",
-		"/var/spool/cron",
-	} {
+	for _, prefix := range systemPersistencePrefixes {
 		if isPathWithin(cleanPath, prefix) {
 			return true
 		}
 	}
 
-	if isHomeDirPath(cleanPath) {
-		switch path.Base(cleanPath) {
-		case ".bashrc", ".bash_profile", ".bash_login", ".profile", ".zshrc", ".zprofile", ".zshenv":
-			return true
+	if cleanPath == "/usr/local/cargo/config" || cleanPath == "/usr/local/cargo/config.toml" {
+		return true
+	}
+
+	if sub, ok := homeRelativeSubpath(cleanPath); ok {
+		base := path.Base(sub)
+		if !strings.Contains(sub, "/") {
+			for _, b := range homePersistenceBasenames {
+				if base == b {
+					return true
+				}
+			}
+		}
+		for _, p := range homePersistenceSubpaths {
+			if sub == p || strings.HasPrefix(sub, p+"/") {
+				return true
+			}
 		}
 	}
 
@@ -223,28 +612,16 @@ func isSystemPersistencePath(cleanPath string) bool {
 }
 
 func isSensitiveSystemPath(cleanPath string) bool {
-	switch cleanPath {
-	case "/etc/passwd", "/etc/crontab":
-		return true
-	}
-
-	for _, prefix := range []string{
-		"/etc/ssh",
-		"/etc/cron.d",
-		"/etc/cron.daily",
-		"/etc/cron.hourly",
-		"/etc/cron.weekly",
-		"/etc/cron.monthly",
-		"/var/spool/cron",
-	} {
-		if isPathWithin(cleanPath, prefix) {
+	for _, exact := range sensitiveSystemExactPaths {
+		if cleanPath == exact {
 			return true
 		}
 	}
 
-	switch path.Base(cleanPath) {
-	case ".bash_history", ".zsh_history":
-		return true
+	for _, prefix := range sensitiveSystemPrefixes {
+		if isPathWithin(cleanPath, prefix) {
+			return true
+		}
 	}
 
 	return false
@@ -258,22 +635,14 @@ func isOutsideWorkspaceWrite(cleanPath string, inWorkspace bool) bool {
 		return false
 	}
 
-	for _, allowed := range []string{
-		"/dev",
-		"/tmp",
-		"/var/tmp",
-		"/proc/self/fd",
-		"/proc/self/attr",
-		"/proc/self/oom_score_adj",
-		"/proc/self/setgroups",
-		"/proc/self/uid_map",
-		"/proc/self/gid_map",
-		"/root/.npm",
-		"/root/.cache",
-		"/root/.cargo",
-		"/usr/local/cargo",
-	} {
+	for _, allowed := range outsideWorkspaceWriteAllowedPrefixes {
 		if isPathWithin(cleanPath, allowed) {
+			return false
+		}
+	}
+
+	for _, cargoRoot := range cargoHomeRoots {
+		if isCargoCachePath(cleanPath, cargoRoot) {
 			return false
 		}
 	}
@@ -283,6 +652,26 @@ func isOutsideWorkspaceWrite(cleanPath string, inWorkspace bool) bool {
 	}
 
 	return true
+}
+
+func isCargoCachePath(cleanPath string, cargoRoot string) bool {
+	if !strings.HasPrefix(cleanPath, cargoRoot+"/") {
+		return false
+	}
+	sub := strings.TrimPrefix(cleanPath, cargoRoot+"/")
+	for _, dir := range cargoCacheSubdirs {
+		if sub == dir || strings.HasPrefix(sub, dir+"/") {
+			return true
+		}
+	}
+	if !strings.Contains(sub, "/") {
+		for _, prefix := range cargoCacheFilePrefixes {
+			if strings.HasPrefix(sub, prefix) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func isPythonBytecodeCacheWrite(cleanPath string) bool {
@@ -296,31 +685,42 @@ func isPythonBytecodeCacheWrite(cleanPath string) bool {
 	return path.Base(path.Dir(cleanPath)) == "__pycache__"
 }
 
-func isHomeDirPath(cleanPath string) bool {
-	return isPathWithin(cleanPath, "/root") || isPathWithin(cleanPath, "/home")
+func homeRelativeSubpath(cleanPath string) (string, bool) {
+	if strings.HasPrefix(cleanPath, "/root/") {
+		return strings.TrimPrefix(cleanPath, "/root/"), true
+	}
+	if strings.HasPrefix(cleanPath, "/home/") {
+		rest := strings.TrimPrefix(cleanPath, "/home/")
+		slash := strings.IndexByte(rest, '/')
+		if slash <= 0 || slash == len(rest)-1 {
+			return "", false
+		}
+		return rest[slash+1:], true
+	}
+	return "", false
 }
 
 func isHomeCacheWrite(cleanPath string) bool {
 	if !strings.HasPrefix(cleanPath, "/home/") {
 		return false
 	}
-	// Match /home/<user>/.npm, /home/<user>/.cache, /home/<user>/.cargo
-	rest := strings.TrimPrefix(cleanPath, "/home/")
-	slash := strings.IndexByte(rest, '/')
-	if slash <= 0 {
+	sub, ok := homeRelativeSubpath(cleanPath)
+	if !ok {
 		return false
 	}
-	sub := rest[slash+1:]
-	for _, cacheDir := range []string{".npm", ".cache", ".cargo"} {
+	for _, cacheDir := range []string{".npm", ".cache"} {
 		if sub == cacheDir || strings.HasPrefix(sub, cacheDir+"/") {
 			return true
 		}
+	}
+	if strings.HasPrefix(sub, ".cargo/") {
+		return isCargoCachePath("/home/_/"+sub, "/home/_/.cargo")
 	}
 	return false
 }
 
 func isProcEnvironPath(cleanPath string) bool {
-	if cleanPath == "/proc/self/environ" {
+	if cleanPath == "/proc/self/environ" || cleanPath == "/proc/thread-self/environ" {
 		return true
 	}
 	if !strings.HasPrefix(cleanPath, "/proc/") || !strings.HasSuffix(cleanPath, "/environ") {
@@ -336,6 +736,17 @@ func isProcEnvironPath(cleanPath string) bool {
 		}
 	}
 	return true
+}
+
+func hasSubpath(cleanPath string, sub string) bool {
+	if cleanPath == sub || strings.HasPrefix(cleanPath, sub+"/") {
+		return true
+	}
+	needle := "/" + sub
+	if strings.HasSuffix(cleanPath, needle) {
+		return true
+	}
+	return strings.Contains(cleanPath, needle+"/")
 }
 
 func hasPathSegment(cleanPath string, segment string) bool {

@@ -212,13 +212,14 @@ jobs:
           set -e
           test "$exit_code" -eq 1
           jq -e '
+            .schema_version == 1 and
             .operator_recommendation == "block" and
             .technical_verdict == "suspicious_diff" and
             .baseline.stable == true and
             .candidate.stable == true and
             (any(.findings[]; .kind == "new_process_exec") | not) and
-            any(.findings[]; .kind == "new_sensitive_file_access" and .step == "exercise package" and (.message | contains("/root/.ssh/id_rsa"))) and
-            any(.findings[]; .kind == "new_network_connect" and .step == "exercise package" and (.message | contains("4444"))) and
+            any(.findings[]; .kind == "new_sensitive_file_access" and .step == "exercise package" and .scope == "sensitive_credential" and .path == "/root/.ssh/id_rsa" and .access == "read" and .process == "node") and
+            any(.findings[]; .kind == "new_network_connect" and .step == "exercise package" and .scope == "external" and .protocol == "tcp" and .address == "198.51.100.1" and .port == 4444 and .process == "node") and
             any(.rule_hits[]; .category == "hard_block" and .rule_id == "hard-block-sensitive-credential-access")
           ' "$out/report.json"
 

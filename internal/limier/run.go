@@ -45,6 +45,7 @@ type Result struct {
 
 func Run(ctx context.Context, options Options) Result {
 	runReport := report.Report{
+		SchemaVersion:          report.SchemaVersion,
 		LimierVersion:          options.LimierVersion,
 		GeneratedAt:            time.Now().UTC(),
 		TechnicalVerdict:       verdict.TechnicalInconclusive,
