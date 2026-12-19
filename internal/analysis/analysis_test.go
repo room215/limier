@@ -518,6 +518,43 @@ func TestCompareRunsPopulatesStructuredFindingFields(t *testing.T) {
 	}
 }
 
+func TestCompareNetworkEventsUsesConsistentRepresentativeTuple(t *testing.T) {
+	t.Parallel()
+
+	findings := compareRuns(
+		runWithEvents(),
+		runWithEvents(
+			networkEvent("exercise", "tcp", "198.51.100.1", 443, collector.NetworkScopeExternal, "node"),
+			networkEvent("exercise", "tcp", "198.51.100.2", 443, collector.NetworkScopeExternal, "curl"),
+			networkEvent("exercise", "udp", "1.1.1.1", 53, collector.NetworkScopeDNS, "node"),
+			networkEvent("exercise", "tcp", "8.8.8.8", 53, collector.NetworkScopeDNS, "curl"),
+		),
+		0,
+	)
+
+	var extFinding, dnsFinding report.Finding
+	for _, f := range findings {
+		if f.Kind != "new_network_connect" {
+			continue
+		}
+		switch f.Scope {
+		case collector.NetworkScopeExternal:
+			extFinding = f
+		case collector.NetworkScopeDNS:
+			dnsFinding = f
+		}
+	}
+
+	// 198.51.100.1 was observed with node (not curl); Address and Process must come from one event.
+	if extFinding.Address != "198.51.100.1" || extFinding.Process != "node" || extFinding.Protocol != "tcp" {
+		t.Fatalf("external finding = %#v, want representative tuple (tcp, 198.51.100.1, node)", extFinding)
+	}
+	// 1.1.1.1 was observed over udp by node; Protocol, Address, and Process must match that single tuple.
+	if dnsFinding.Address != "1.1.1.1" || dnsFinding.Process != "node" || dnsFinding.Protocol != "udp" {
+		t.Fatalf("dns finding = %#v, want representative tuple (udp, 1.1.1.1, node)", dnsFinding)
+	}
+}
+
 func TestCompareRunsDetectsNewProcessExec(t *testing.T) {
 	t.Parallel()
 

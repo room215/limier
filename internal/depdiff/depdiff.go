@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
@@ -79,7 +80,78 @@ type ExtractOptions struct {
 	// PolicyPaths are additional repository-relative file or directory paths
 	// (such as custom --rules, --scenario, or --fixture paths) whose modification
 	// in the git diff must be flagged as a manual-review policy issue.
+	// "." represents the repository root (for example when --fixture . is configured).
 	PolicyPaths []string
+	// ExactPolicyPaths are repository-relative paths matched only by exact path
+	// equality (used to guard symlink ancestors of configured paths without flagging
+	// unrelated sibling files inside normal directories).
+	ExactPolicyPaths []string
+}
+
+// ResolveRepoRoot returns the Git worktree root containing repoDir.
+func ResolveRepoRoot(ctx context.Context, repoDir string) (string, error) {
+	if strings.TrimSpace(repoDir) == "" {
+		repoDir = "."
+	}
+	absRepoDir, err := filepath.Abs(repoDir)
+	if err != nil {
+		return "", fmt.Errorf("resolve repository path %q: %w", repoDir, err)
+	}
+
+	args := []string{"-c", "safe.directory=" + absRepoDir}
+	seenSafe := map[string]struct{}{absRepoDir: {}}
+	addSafe := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, ok := seenSafe[p]; ok {
+			return
+		}
+		seenSafe[p] = struct{}{}
+		args = append(args, "-c", "safe.directory="+p)
+	}
+	if evalAbs, evalErr := filepath.EvalSymlinks(absRepoDir); evalErr == nil {
+		addSafe(evalAbs)
+	}
+	if dotGitDir := findNearestGitAncestor(absRepoDir); dotGitDir != "" {
+		addSafe(dotGitDir)
+		if evalDotGit, evalErr := filepath.EvalSymlinks(dotGitDir); evalErr == nil {
+			addSafe(evalDotGit)
+		}
+	}
+	args = append(args, "-C", absRepoDir, "rev-parse", "--show-toplevel")
+
+	cmd := exec.CommandContext(ctx, "git", args...)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			return "", fmt.Errorf("resolve git repository root for %q: %w (stderr: %s)", absRepoDir, err, msg)
+		}
+		return "", fmt.Errorf("resolve git repository root for %q: %w", absRepoDir, err)
+	}
+
+	root := strings.TrimSpace(stdout.String())
+	if root == "" {
+		return "", fmt.Errorf("resolve git repository root for %q: empty output", absRepoDir)
+	}
+	return filepath.Clean(root), nil
+}
+
+func findNearestGitAncestor(dir string) string {
+	current := filepath.Clean(dir)
+	for {
+		if _, err := os.Stat(filepath.Join(current, ".git")); err == nil {
+			return current
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return ""
+		}
+		current = parent
+	}
 }
 
 // ExtractGit inspects the git diff between baseRef and headRef in repoDir and
@@ -97,6 +169,9 @@ func ExtractGitWithOptions(ctx context.Context, repoDir string, baseRef string, 
 	absRepoDir, err := filepath.Abs(repoDir)
 	if err != nil {
 		return Result{}, fmt.Errorf("resolve repository path %q: %w", repoDir, err)
+	}
+	if root, rootErr := ResolveRepoRoot(ctx, absRepoDir); rootErr == nil {
+		absRepoDir = root
 	}
 
 	baseRef = strings.TrimSpace(baseRef)
@@ -127,12 +202,14 @@ func ExtractGitWithOptions(ctx context.Context, repoDir string, baseRef string, 
 		return Result{}, err
 	}
 
-	policyPaths := normalizePolicyPaths(opts.PolicyPaths)
+	policyPaths := normalizePolicyPaths(opts.PolicyPaths, true)
+	exactPolicyPaths := normalizePolicyPaths(opts.ExactPolicyPaths, false)
 	changes := make([]FileChange, 0, len(entries))
 	for _, entry := range entries {
 		isSubmodule := entry.oldMode == "160000" || entry.newMode == "160000"
-		classified := classifyFilePathWithPolicies(entry.path, policyPaths)
-		if !isSubmodule && classified.role == roleNone {
+		classified := classifyFilePath(entry.path)
+		policyMatched := matchesConfiguredPolicy(entry.path, policyPaths, exactPolicyPaths)
+		if !isSubmodule && !policyMatched && classified.role == roleNone {
 			continue
 		}
 
@@ -163,7 +240,10 @@ func ExtractGitWithOptions(ctx context.Context, repoDir string, baseRef string, 
 		changes = append(changes, change)
 	}
 
-	result := ExtractChangesWithOptions(changes, ExtractOptions{PolicyPaths: policyPaths})
+	result := ExtractChangesWithOptions(changes, ExtractOptions{
+		PolicyPaths:      policyPaths,
+		ExactPolicyPaths: exactPolicyPaths,
+	})
 	result.BaseSHA = baseSHA
 	result.HeadSHA = headSHA
 	if warning != "" {
@@ -181,6 +261,9 @@ func ReadGitRegularFile(ctx context.Context, repoDir string, commitRef string, r
 	absRepoDir, err := filepath.Abs(repoDir)
 	if err != nil {
 		return nil, false, fmt.Errorf("resolve repository path %q: %w", repoDir, err)
+	}
+	if root, rootErr := ResolveRepoRoot(ctx, absRepoDir); rootErr == nil {
+		absRepoDir = root
 	}
 
 	commitRef = strings.TrimSpace(commitRef)
@@ -247,7 +330,8 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 		depFilesSeen = map[string]struct{}{}
 		result       Result
 	)
-	policyPaths := normalizePolicyPaths(opts.PolicyPaths)
+	policyPaths := normalizePolicyPaths(opts.PolicyPaths, true)
+	exactPolicyPaths := normalizePolicyPaths(opts.ExactPolicyPaths, false)
 
 	for _, change := range changes {
 		if change.OldMode == "160000" || change.NewMode == "160000" {
@@ -259,8 +343,9 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 			continue
 		}
 
-		c := classifyFilePathWithPolicies(change.Path, policyPaths)
-		if c.role == roleNone {
+		c := classifyFilePath(change.Path)
+		policyMatched := matchesConfiguredPolicy(change.Path, policyPaths, exactPolicyPaths)
+		if !policyMatched && c.role == roleNone {
 			continue
 		}
 		depFilesSeen[change.Path] = struct{}{}
@@ -274,17 +359,22 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 			continue
 		}
 
+		if policyMatched {
+			result.Issues = append(result.Issues, Issue{
+				File:    change.Path,
+				Message: fmt.Sprintf("configured Limier policy, scenario, or fixture path changed: %s", change.Path),
+			})
+		}
+
 		switch c.role {
 		case roleUnsupported:
-			msg := fmt.Sprintf("unsupported dependency, vendored, or policy file changed: %s", change.Path)
-			if c.kind == "configured_policy" {
-				msg = fmt.Sprintf("configured Limier policy, scenario, or fixture path changed: %s", change.Path)
+			if !policyMatched {
+				result.Issues = append(result.Issues, Issue{
+					Ecosystem: c.ecosystem,
+					File:      change.Path,
+					Message:   fmt.Sprintf("unsupported dependency, vendored, or policy file changed: %s", change.Path),
+				})
 			}
-			result.Issues = append(result.Issues, Issue{
-				Ecosystem: c.ecosystem,
-				File:      change.Path,
-				Message:   msg,
-			})
 		case roleManifest, roleLockfile:
 			switch c.ecosystem {
 			case "npm":
@@ -309,23 +399,33 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 }
 
 func cleanRepoRelativePath(raw string) (string, bool) {
+	return cleanPolicyPath(raw, false)
+}
+
+func cleanPolicyPath(raw string, allowRoot bool) (string, bool) {
 	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
 	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
 		return "", false
 	}
 	clean := path.Clean(trimmed)
+	if clean == "." {
+		if allowRoot {
+			return ".", true
+		}
+		return "", false
+	}
 	clean = strings.TrimPrefix(clean, "./")
-	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+	if clean == "" || clean == ".." || strings.HasPrefix(clean, "../") {
 		return "", false
 	}
 	return clean, true
 }
 
-func normalizePolicyPaths(rawPaths []string) []string {
+func normalizePolicyPaths(rawPaths []string, allowRoot bool) []string {
 	seen := map[string]struct{}{}
 	var out []string
 	for _, raw := range rawPaths {
-		clean, ok := cleanRepoRelativePath(raw)
+		clean, ok := cleanPolicyPath(raw, allowRoot)
 		if !ok {
 			continue
 		}
@@ -339,25 +439,23 @@ func normalizePolicyPaths(rawPaths []string) []string {
 	return out
 }
 
-func matchesPolicyPath(cleanPath string, policyPaths []string) bool {
+func matchesConfiguredPolicy(filePath string, policyPaths []string, exactPolicyPaths []string) bool {
+	clean := path.Clean(strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/")))
+	clean = strings.TrimPrefix(clean, "./")
+	if clean == "" || clean == "." {
+		return false
+	}
 	for _, p := range policyPaths {
-		if cleanPath == p || strings.HasPrefix(cleanPath, p+"/") {
+		if p == "." || clean == p || strings.HasPrefix(clean, p+"/") {
+			return true
+		}
+	}
+	for _, exact := range exactPolicyPaths {
+		if clean == exact {
 			return true
 		}
 	}
 	return false
-}
-
-func classifyFilePathWithPolicies(filePath string, policyPaths []string) classifiedFile {
-	clean := path.Clean(strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/")))
-	clean = strings.TrimPrefix(clean, "./")
-	if clean == "" || clean == "." {
-		return classifiedFile{}
-	}
-	if matchesPolicyPath(clean, policyPaths) {
-		return classifiedFile{role: roleUnsupported, kind: "configured_policy"}
-	}
-	return classifyFilePath(clean)
 }
 
 func classifyFilePath(filePath string) classifiedFile {

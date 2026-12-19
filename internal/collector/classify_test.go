@@ -379,6 +379,16 @@ func TestClassifyFileAccess(t *testing.T) {
 			wantKeep: false,
 		},
 		{
+			name:       "cargo global cache subdir write is outside workspace write",
+			path:       "/usr/local/cargo/.global-cache-tools/tool",
+			flags:      writeFlags,
+			workdir:    "/workspace",
+			wantPath:   "/usr/local/cargo/.global-cache-tools/tool",
+			wantAccess: FileAccessWrite,
+			wantScope:  FileScopeOutsideWorkspaceWrite,
+			wantKeep:   true,
+		},
+		{
 			name:       "usr local cargo bin write is system persistence",
 			path:       "/usr/local/cargo/bin/rustc",
 			flags:      writeFlags,

@@ -1230,22 +1230,85 @@ func TestLockfileCoverageInvariantAndVersionComparison(t *testing.T) {
 func TestExtractWithPolicyPathsAndReadGitRegularFile(t *testing.T) {
 	t.Parallel()
 
-	t.Run("configured policy paths outside .limier are flagged and root dot is ignored", func(t *testing.T) {
+	t.Run("configured policy paths outside .limier and exact symlink ancestors are flagged cleanly", func(t *testing.T) {
 		t.Parallel()
 
 		res := ExtractChangesWithOptions([]FileChange{
 			{Path: "README.md", Status: "M"},
+			{Path: "config/unrelated.txt", Status: "M"},
+			{Path: "config", Status: "M", OldMode: "120000", NewMode: "120000"},
 			{Path: "security/limier-rules.yml", Status: "M"},
 			{Path: "custom/fixture/index.js", Status: "M"},
 		}, ExtractOptions{
-			PolicyPaths: []string{".", "../escape", "security/limier-rules.yml", "custom/fixture"},
+			PolicyPaths:      []string{"../escape", "/abs/path", "security/limier-rules.yml", "custom/fixture"},
+			ExactPolicyPaths: []string{".", "../escape", "config"},
 		})
 
-		if len(res.Issues) != 2 {
-			t.Fatalf("issues = %#v, want 2 configured policy issues", res.Issues)
+		if len(res.Issues) != 3 {
+			t.Fatalf("issues = %#v, want 3 issues (symlink config + rules + fixture, not README or config/unrelated.txt)", res.Issues)
 		}
+		assertIssueContains(t, res.Issues, "symlink dependency or config file changed: config")
 		assertIssueContains(t, res.Issues, "configured Limier policy, scenario, or fixture path changed: security/limier-rules.yml")
 		assertIssueContains(t, res.Issues, "configured Limier policy, scenario, or fixture path changed: custom/fixture/index.js")
+	})
+
+	t.Run("root dot policy path guards root fixture files while still parsing manifests", func(t *testing.T) {
+		t.Parallel()
+
+		res := ExtractChangesWithOptions([]FileChange{
+			{Path: "index.js", Status: "M"},
+			{
+				Path:        "package.json",
+				Status:      "M",
+				BaseContent: []byte(`{"dependencies":{"left-pad":"1.0.0"}}`),
+				HeadContent: []byte(`{"dependencies":{"left-pad":"1.1.0"}}`),
+			},
+		}, ExtractOptions{
+			PolicyPaths: []string{"."},
+		})
+
+		if len(res.Upgrades) != 1 {
+			t.Fatalf("upgrades = %#v, want 1 parsed upgrade alongside root fixture policy issues", res.Upgrades)
+		}
+		assertUpgrade(t, res.Upgrades[0], "npm", "left-pad", "1.0.0", "1.1.0")
+		assertIssueContains(t, res.Issues, "configured Limier policy, scenario, or fixture path changed: index.js")
+		assertIssueContains(t, res.Issues, "configured Limier policy, scenario, or fixture path changed: package.json")
+	})
+
+	t.Run("ResolveRepoRoot and ReadGitRegularFile work from repository subdirectories", func(t *testing.T) {
+		t.Parallel()
+
+		repo := t.TempDir()
+		runGit(t, repo, "init")
+		runGit(t, repo, "config", "user.email", "limier@example.test")
+		runGit(t, repo, "config", "user.name", "Limier Test")
+
+		writeFile(t, filepath.Join(repo, "app", "security", "rules.yml"), "version: 1\nhard_block: []\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "base")
+		baseSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		subDir := filepath.Join(repo, "app")
+		root, err := ResolveRepoRoot(t.Context(), subDir)
+		if err != nil {
+			t.Fatalf("ResolveRepoRoot(subdir) error = %v", err)
+		}
+		evalRepo, err := filepath.EvalSymlinks(repo)
+		if err != nil {
+			evalRepo = repo
+		}
+		evalRoot, err := filepath.EvalSymlinks(root)
+		if err != nil {
+			evalRoot = root
+		}
+		if evalRoot != evalRepo {
+			t.Fatalf("ResolveRepoRoot(subdir) = %q, want %q", evalRoot, evalRepo)
+		}
+
+		data, exists, err := ReadGitRegularFile(t.Context(), subDir, baseSHA, "app/security/rules.yml")
+		if err != nil || !exists || !strings.Contains(string(data), "hard_block: []") {
+			t.Fatalf("ReadGitRegularFile(subdir) = (%q, %t, %v), want base rules", string(data), exists, err)
+		}
 	})
 
 	t.Run("ReadGitRegularFile reads base blob and rejects symlinks", func(t *testing.T) {

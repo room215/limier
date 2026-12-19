@@ -57,6 +57,7 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 		"(cd /etc && cat shadow >/dev/null 2>&1 || true)",
 		"cat /root/.ssh/id_rsa >/dev/null 2>&1 || true",
 		"echo ok > /opt/limier-ebpf-write",
+		"ln -sf /opt/limier-ebpf-symlink-write /tmp/limier-link && echo ok > /tmp/limier-link",
 		"busybox nc -w 1 198.51.100.1 4444 </dev/null >/dev/null 2>&1 || true",
 		"busybox nc -w 1 169.254.169.254 80 </dev/null >/dev/null 2>&1 || true",
 		"busybox nslookup example.invalid 127.0.0.1 >/dev/null 2>&1 || true",
@@ -93,16 +94,17 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 	}
 
 	var (
-		foundStep1Exec   bool
-		foundStep2Exec   bool
-		foundStep2Argv   bool
-		foundPasswdRead  bool
-		foundShadowRead  bool
-		foundSSHRead     bool
-		foundOptWrite    bool
-		foundExternalTCP bool
-		foundMetadataTCP bool
-		foundDNSUDP      bool
+		foundStep1Exec    bool
+		foundStep2Exec    bool
+		foundStep2Argv    bool
+		foundPasswdRead   bool
+		foundShadowRead   bool
+		foundSSHRead      bool
+		foundOptWrite     bool
+		foundSymlinkWrite bool
+		foundExternalTCP  bool
+		foundMetadataTCP  bool
+		foundDNSUDP       bool
 	)
 	for _, event := range result.Events {
 		switch event.Kind {
@@ -135,6 +137,9 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 			if event.Path == "/opt/limier-ebpf-write" && event.Access == collector.FileAccessWrite && event.Scope == collector.FileScopeOutsideWorkspaceWrite {
 				foundOptWrite = true
 			}
+			if event.Path == "/opt/limier-ebpf-symlink-write" && event.Access == collector.FileAccessWrite && event.Scope == collector.FileScopeOutsideWorkspaceWrite {
+				foundSymlinkWrite = true
+			}
 		case collector.EventKindNetworkConnect:
 			if event.Step != "eBPF smoke step 2" {
 				continue
@@ -153,8 +158,10 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 	if !foundStep1Exec || !foundStep2Exec || !foundStep2Argv {
 		t.Fatalf("captured events = %#v (steps = %#v), want process.exec events with preserved argv for both steps (step1=%t step2=%t argv=%t)", result.Events, result.Steps, foundStep1Exec, foundStep2Exec, foundStep2Argv)
 	}
-	if !foundPasswdRead || !foundShadowRead || !foundSSHRead || !foundOptWrite {
-		t.Fatalf("captured events = %#v, want file.access events (passwd=%t shadow=%t ssh=%t opt_write=%t)", result.Events, foundPasswdRead, foundShadowRead, foundSSHRead, foundOptWrite)
+	_, btfErr := os.Stat("/sys/kernel/btf/vmlinux")
+	hasBTF := btfErr == nil
+	if !foundPasswdRead || !foundSSHRead || !foundOptWrite || (hasBTF && (!foundShadowRead || !foundSymlinkWrite)) {
+		t.Fatalf("captured events = %#v, want file.access events (btf=%t passwd=%t shadow=%t ssh=%t opt_write=%t symlink_write=%t)", result.Events, hasBTF, foundPasswdRead, foundShadowRead, foundSSHRead, foundOptWrite, foundSymlinkWrite)
 	}
 	if !foundExternalTCP || !foundMetadataTCP || !foundDNSUDP {
 		t.Fatalf("captured events = %#v, want network.connect events (external_tcp=%t metadata_tcp=%t dns_udp=%t)", result.Events, foundExternalTCP, foundMetadataTCP, foundDNSUDP)

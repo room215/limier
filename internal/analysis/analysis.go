@@ -471,10 +471,17 @@ type networkEventKey struct {
 	Address  string
 }
 
+type networkConnTuple struct {
+	Protocol string
+	Address  string
+	Process  string
+}
+
 type networkObservation struct {
-	Addresses map[string]struct{}
-	Processes map[string]struct{}
-	Protocols map[string]struct{}
+	Addresses   map[string]struct{}
+	Processes   map[string]struct{}
+	Protocols   map[string]struct{}
+	Connections map[networkConnTuple]struct{}
 }
 
 func normalizeNetworkEvent(event collector.Event) (networkEventKey, string, string, string, bool) {
@@ -543,9 +550,10 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 		obs, exists := candidateObs[key]
 		if !exists {
 			obs = &networkObservation{
-				Addresses: map[string]struct{}{},
-				Processes: map[string]struct{}{},
-				Protocols: map[string]struct{}{},
+				Addresses:   map[string]struct{}{},
+				Processes:   map[string]struct{}{},
+				Protocols:   map[string]struct{}{},
+				Connections: map[networkConnTuple]struct{}{},
 			}
 			candidateObs[key] = obs
 		}
@@ -558,6 +566,11 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 		if proto != "" {
 			obs.Protocols[proto] = struct{}{}
 		}
+		obs.Connections[networkConnTuple{
+			Protocol: proto,
+			Address:  addr,
+			Process:  process,
+		}] = struct{}{}
 	}
 
 	var newKeys []networkEventKey
@@ -618,13 +631,24 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 			candidateValue = summarizeValues(endpoints, 3)
 		}
 
+		primaryProtocol := protoLabel
 		primaryAddress := key.Address
-		if primaryAddress == "" && len(addresses) > 0 {
-			primaryAddress = addresses[0]
-		}
 		primaryProcess := ""
-		if len(processes) > 0 {
-			primaryProcess = processes[0]
+		if rep, ok := selectRepresentativeNetworkConn(obs.Connections); ok {
+			if rep.Protocol != "" {
+				primaryProtocol = rep.Protocol
+			}
+			if primaryAddress == "" {
+				primaryAddress = rep.Address
+			}
+			primaryProcess = rep.Process
+		} else {
+			if primaryAddress == "" && len(addresses) > 0 {
+				primaryAddress = addresses[0]
+			}
+			if len(processes) > 0 {
+				primaryProcess = processes[0]
+			}
 		}
 
 		findings = append(findings, report.Finding{
@@ -634,7 +658,7 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 			Phase:          stepPhases[key.Step],
 			Scope:          key.Scope,
 			Process:        primaryProcess,
-			Protocol:       protoLabel,
+			Protocol:       primaryProtocol,
 			Address:        primaryAddress,
 			Port:           key.Port,
 			Message:        fmt.Sprintf("candidate opened a new outbound network connection during step %q: %s (%s)", key.Step, target, strings.Join(meta, ", ")),
@@ -645,6 +669,32 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 	}
 
 	return findings
+}
+
+func selectRepresentativeNetworkConn(conns map[networkConnTuple]struct{}) (networkConnTuple, bool) {
+	if len(conns) == 0 {
+		return networkConnTuple{}, false
+	}
+	list := make([]networkConnTuple, 0, len(conns))
+	for conn := range conns {
+		list = append(list, conn)
+	}
+	sort.Slice(list, func(i, j int) bool {
+		if (list[i].Address == "") != (list[j].Address == "") {
+			return list[i].Address != ""
+		}
+		if (list[i].Process == "") != (list[j].Process == "") {
+			return list[i].Process != ""
+		}
+		if list[i].Address != list[j].Address {
+			return list[i].Address < list[j].Address
+		}
+		if list[i].Process != list[j].Process {
+			return list[i].Process < list[j].Process
+		}
+		return list[i].Protocol < list[j].Protocol
+	})
+	return list[0], true
 }
 
 type fileEventKey struct {

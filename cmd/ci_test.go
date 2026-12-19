@@ -666,6 +666,150 @@ func TestRunGitHubCIGroupedAggregationCleanupAndRemovalsPolicy(t *testing.T) {
 			t.Fatalf("observedRulesPath = %q, want external path %q", observedRulesPath, externalRules)
 		}
 	})
+
+	t.Run("running from repository subdirectory guards and loads base rules relative to git root", func(t *testing.T) {
+		t.Parallel()
+
+		baseRules := "version: 1\nhard_block:\n  - id: hb-sub\n    finding: new_sensitive_file_access\n"
+		headRules := "version: 1\nsuppress:\n  - id: hide-sub\n    finding: new_sensitive_file_access\n"
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"app/package.json":       `{"dependencies":{"left-pad":"1.0.0"}}` + "\n",
+			"app/security/rules.yml": baseRules,
+		}, map[string]string{
+			"app/package.json":       `{"dependencies":{"left-pad":"1.1.0"}}` + "\n",
+			"app/security/rules.yml": headRules,
+		})
+		subDir := filepath.Join(repo, "app")
+		outputDir := filepath.Join(t.TempDir(), "limier")
+
+		var observedRulesContent string
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   subDir,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			rulesPath: filepath.Join(subDir, "security", "rules.yml"),
+			getenv:    emptyCIEnv,
+			runFn: func(_ context.Context, opts runOptions) (report.Report, error) {
+				observedRulesContent = readFileText(t, opts.rulesPath)
+				return fakeRunReport(opts, verdict.TechnicalNoDiff, verdict.RecommendationGoodToGo, 0), nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI(subdir) error = %v", err)
+		}
+		if observedRulesContent != baseRules {
+			t.Fatalf("executed rules content = %q, want trusted base rules %q", observedRulesContent, baseRules)
+		}
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.OperatorRecommendation != "needs_review" {
+			t.Fatalf("status = %#v, want needs_review when app/security/rules.yml changes", status)
+		}
+		if len(status.Issues) == 0 || !strings.Contains(status.Issues[0], "app/security/rules.yml") {
+			t.Fatalf("status.Issues = %#v, want policy issue for app/security/rules.yml", status.Issues)
+		}
+	})
+
+	t.Run("repo-root --fixture guards root-level fixture edits", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"index.js": "console.log('ok');\n",
+		}, map[string]string{
+			"index.js": "console.log('tampered');\n",
+		})
+		outputDir := filepath.Join(t.TempDir(), "limier")
+
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir:   outputDir,
+			failOn:      "block,rerun",
+			repoDir:     repo,
+			baseRef:     baseSHA,
+			headRef:     headSHA,
+			fixturePath: repo,
+			getenv:      emptyCIEnv,
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI(root fixture) error = %v", err)
+		}
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.Status != "needs_review" || status.OperatorRecommendation != "needs_review" {
+			t.Fatalf("status = %#v, want needs_review for root fixture edit", status)
+		}
+		if len(status.Issues) == 0 || !strings.Contains(status.Issues[0], "index.js") {
+			t.Fatalf("status.Issues = %#v, want policy issue for index.js", status.Issues)
+		}
+	})
+
+	t.Run("retargeting symlink ancestor for --scenario or --fixture triggers policy issue", func(t *testing.T) {
+		t.Parallel()
+
+		repo := t.TempDir()
+		runCITestGit(t, repo, "init")
+		runCITestGit(t, repo, "config", "user.email", "limier@example.test")
+		runCITestGit(t, repo, "config", "user.name", "Limier Test")
+
+		writeCITestFile(t, filepath.Join(repo, "trusted", "scenario.yml"), "version: 1\n")
+		writeCITestFile(t, filepath.Join(repo, "trusted", "app", "index.js"), "console.log('trusted');\n")
+		writeCITestFile(t, filepath.Join(repo, "examples", "scenario.yml"), "version: 1\n")
+		writeCITestFile(t, filepath.Join(repo, "examples", "app", "index.js"), "console.log('evil');\n")
+		if err := os.Symlink("trusted", filepath.Join(repo, "config")); err != nil {
+			t.Fatalf("Symlink(trusted) error = %v", err)
+		}
+		runCITestGit(t, repo, "add", ".")
+		runCITestGit(t, repo, "commit", "-m", "base")
+		baseSHA := strings.TrimSpace(runCITestGit(t, repo, "rev-parse", "HEAD"))
+
+		// PR ONLY retargets symlink config -> examples (examples/* already existed on base).
+		if err := os.Remove(filepath.Join(repo, "config")); err != nil {
+			t.Fatalf("Remove(config) error = %v", err)
+		}
+		if err := os.Symlink("examples", filepath.Join(repo, "config")); err != nil {
+			t.Fatalf("Symlink(examples) error = %v", err)
+		}
+		runCITestGit(t, repo, "add", "config")
+		runCITestGit(t, repo, "commit", "-m", "retarget symlink")
+		headSHA := strings.TrimSpace(runCITestGit(t, repo, "rev-parse", "HEAD"))
+
+		for _, tc := range []struct {
+			name string
+			opts githubCIOptions
+		}{
+			{
+				name: "scenario",
+				opts: githubCIOptions{
+					scenarioPath: filepath.Join(repo, "config", "scenario.yml"),
+				},
+			},
+			{
+				name: "fixture",
+				opts: githubCIOptions{
+					fixturePath: filepath.Join(repo, "config", "app"),
+				},
+			},
+		} {
+			outputDir := filepath.Join(t.TempDir(), "limier-"+tc.name)
+			opts := tc.opts
+			opts.outputDir = outputDir
+			opts.failOn = "block,rerun"
+			opts.repoDir = repo
+			opts.baseRef = baseSHA
+			opts.headRef = headSHA
+			opts.getenv = emptyCIEnv
+
+			if err := runGitHubCI(t.Context(), opts); err != nil {
+				t.Fatalf("runGitHubCI(%s symlink retarget) error = %v", tc.name, err)
+			}
+			status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+			if status.Status != "needs_review" || status.OperatorRecommendation != "needs_review" {
+				t.Fatalf("%s status = %#v, want needs_review on symlink ancestor retarget", tc.name, status)
+			}
+			if len(status.Issues) == 0 || !strings.Contains(status.Issues[0], "symlink dependency or config file changed: config") {
+				t.Fatalf("%s status.Issues = %#v, want symlink policy issue for config", tc.name, status.Issues)
+			}
+		}
+	})
 }
 
 func initTestGitRepo(t *testing.T, baseFiles map[string]string, headFiles map[string]string) (string, string, string) {

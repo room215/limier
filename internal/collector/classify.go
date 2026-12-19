@@ -103,6 +103,22 @@ const (
 	FileDirHintEtcSudoersD
 	FileDirHintVarSpoolCron
 	FileDirHintRunSecrets
+	FileDirHintRootHome
+	FileDirHintRootSSH
+	FileDirHintRootAWS
+	FileDirHintRootAzure
+	FileDirHintRootKube
+	FileDirHintRootGnuPG
+	FileDirHintRootGCloud
+	FileDirHintRootGH
+	FileDirHintBin
+	FileDirHintSbin
+	FileDirHintUsrBin
+	FileDirHintUsrSbin
+	FileDirHintUsrLocalBin
+	FileDirHintUsrLocalSbin
+	FileDirHintOpt
+	FileDirHintProcSelf
 	FileDirHintSSH
 	FileDirHintAWS
 	FileDirHintAzure
@@ -113,12 +129,16 @@ const (
 )
 
 type fileDirHintRule struct {
-	Hint     FileDirHint
-	Base     string
-	D0       string
-	D1       string
-	D1IsRoot bool
-	IsRoot   bool
+	Hint          FileDirHint
+	Base          string
+	D0            string
+	D1            string
+	D2            string
+	D1IsRoot      bool
+	D2IsRoot      bool
+	D3IsRoot      bool
+	IsRoot        bool
+	SensitiveRead bool
 }
 
 // Single source of truth for file classification and kernel BPF pre-filtering.
@@ -263,19 +283,34 @@ var (
 	}
 
 	fileDirHintRules = []fileDirHintRule{
-		{Hint: FileDirHintEtcSSH, Base: "/etc/ssh", D0: "ssh", D1: "etc"},
-		{Hint: FileDirHintEtcCronD, Base: "/etc/cron.d", D0: "cron.d", D1: "etc"},
-		{Hint: FileDirHintEtcSudoersD, Base: "/etc/sudoers.d", D0: "sudoers.d", D1: "etc"},
-		{Hint: FileDirHintVarSpoolCron, Base: "/var/spool/cron", D0: "cron", D1: "spool"},
-		{Hint: FileDirHintRunSecrets, Base: "/run/secrets", D0: "secrets", D1: "run"},
+		{Hint: FileDirHintEtcSSH, Base: "/etc/ssh", D0: "ssh", D1: "etc", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintEtcCronD, Base: "/etc/cron.d", D0: "cron.d", D1: "etc", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintEtcSudoersD, Base: "/etc/sudoers.d", D0: "sudoers.d", D1: "etc", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintVarSpoolCron, Base: "/var/spool/cron", D0: "cron", D1: "spool", D2: "var", D3IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRunSecrets, Base: "/run/secrets", D0: "secrets", D1: "run", D2IsRoot: true, SensitiveRead: true},
 		{Hint: FileDirHintEtc, Base: "/etc", D0: "etc", D1IsRoot: true},
-		{Hint: FileDirHintSSH, Base: ".ssh", D0: ".ssh"},
-		{Hint: FileDirHintAWS, Base: ".aws", D0: ".aws"},
-		{Hint: FileDirHintAzure, Base: ".azure", D0: ".azure"},
-		{Hint: FileDirHintKube, Base: ".kube", D0: ".kube"},
-		{Hint: FileDirHintGnuPG, Base: ".gnupg", D0: ".gnupg"},
-		{Hint: FileDirHintGCloud, Base: ".config/gcloud", D0: "gcloud", D1: ".config"},
-		{Hint: FileDirHintGH, Base: ".config/gh", D0: "gh", D1: ".config"},
+		{Hint: FileDirHintRootSSH, Base: "/root/.ssh", D0: ".ssh", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootAWS, Base: "/root/.aws", D0: ".aws", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootAzure, Base: "/root/.azure", D0: ".azure", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootKube, Base: "/root/.kube", D0: ".kube", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootGnuPG, Base: "/root/.gnupg", D0: ".gnupg", D1: "root", D2IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootGCloud, Base: "/root/.config/gcloud", D0: "gcloud", D1: ".config", D2: "root", D3IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootGH, Base: "/root/.config/gh", D0: "gh", D1: ".config", D2: "root", D3IsRoot: true, SensitiveRead: true},
+		{Hint: FileDirHintRootHome, Base: "/root", D0: "root", D1IsRoot: true},
+		{Hint: FileDirHintUsrLocalBin, Base: "/usr/local/bin", D0: "bin", D1: "local", D2: "usr", D3IsRoot: true},
+		{Hint: FileDirHintUsrLocalSbin, Base: "/usr/local/sbin", D0: "sbin", D1: "local", D2: "usr", D3IsRoot: true},
+		{Hint: FileDirHintUsrBin, Base: "/usr/bin", D0: "bin", D1: "usr", D2IsRoot: true},
+		{Hint: FileDirHintUsrSbin, Base: "/usr/sbin", D0: "sbin", D1: "usr", D2IsRoot: true},
+		{Hint: FileDirHintBin, Base: "/bin", D0: "bin", D1IsRoot: true},
+		{Hint: FileDirHintSbin, Base: "/sbin", D0: "sbin", D1IsRoot: true},
+		{Hint: FileDirHintOpt, Base: "/opt", D0: "opt", D1IsRoot: true},
+		{Hint: FileDirHintSSH, Base: ".ssh", D0: ".ssh", SensitiveRead: true},
+		{Hint: FileDirHintAWS, Base: ".aws", D0: ".aws", SensitiveRead: true},
+		{Hint: FileDirHintAzure, Base: ".azure", D0: ".azure", SensitiveRead: true},
+		{Hint: FileDirHintKube, Base: ".kube", D0: ".kube", SensitiveRead: true},
+		{Hint: FileDirHintGnuPG, Base: ".gnupg", D0: ".gnupg", SensitiveRead: true},
+		{Hint: FileDirHintGCloud, Base: ".config/gcloud", D0: "gcloud", D1: ".config", SensitiveRead: true},
+		{Hint: FileDirHintGH, Base: ".config/gh", D0: "gh", D1: ".config", SensitiveRead: true},
 		{Hint: FileDirHintRoot, Base: "/", IsRoot: true},
 	}
 )
@@ -313,9 +348,10 @@ func defaultBPFFileFilterSpec() bpfFileFilterSpec {
 		for _, sub := range cargoCacheSubdirs {
 			writeSkip = append(writeSkip, root+"/"+sub+"/")
 		}
-		for _, prefix := range cargoCacheFilePrefixes {
-			writeSkip = append(writeSkip, root+"/"+prefix)
-		}
+		// Do not pre-filter top-level Cargo cache-file prefixes (e.g. .global-cache*)
+		// in BPF: a subdirectory like /usr/local/cargo/.global-cache-tools/tool is not
+		// exempt and must reach Go classification; top-level lockfiles are low-volume
+		// and dropped in ClassifyFileAccess.
 	}
 
 	absReads := []string{
@@ -424,6 +460,9 @@ func ResolveFileDirHint(rawPath string, hint FileDirHint) string {
 	trimmed := strings.TrimSpace(rawPath)
 	if trimmed == "" || strings.HasPrefix(trimmed, "/") || hint == FileDirHintNone {
 		return trimmed
+	}
+	if hint == FileDirHintProcSelf {
+		return path.Clean(path.Join("/proc/self", trimmed))
 	}
 	for _, rule := range fileDirHintRules {
 		if rule.Hint == hint {
