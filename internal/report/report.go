@@ -24,7 +24,10 @@ const (
 	DiagnosticCategoryInternal   DiagnosticCategory = "internal_failure"
 )
 
+const SchemaVersion = 1
+
 type Report struct {
+	SchemaVersion          int                    `json:"schema_version"`
 	LimierVersion          string                 `json:"limier_version"`
 	GeneratedAt            time.Time              `json:"generated_at"`
 	Input                  Input                  `json:"input"`
@@ -141,6 +144,15 @@ type Finding struct {
 	Kind           string   `json:"kind"`
 	Step           string   `json:"step,omitempty"`
 	Phase          string   `json:"phase,omitempty"`
+	Scope          string   `json:"scope,omitempty"`
+	Executable     string   `json:"executable,omitempty"`
+	Argv           []string `json:"argv,omitempty"`
+	Process        string   `json:"process,omitempty"`
+	Path           string   `json:"path,omitempty"`
+	Access         string   `json:"access,omitempty"`
+	Protocol       string   `json:"protocol,omitempty"`
+	Address        string   `json:"address,omitempty"`
+	Port           int      `json:"port,omitempty"`
 	Message        string   `json:"message"`
 	BaselineValue  string   `json:"baseline_value,omitempty"`
 	CandidateValue string   `json:"candidate_value,omitempty"`
@@ -253,6 +265,9 @@ func WriteAll(reportPath string, summaryPath string, runReport Report) error {
 }
 
 func WriteJSON(path string, runReport Report) error {
+	if runReport.SchemaVersion == 0 {
+		runReport.SchemaVersion = SchemaVersion
+	}
 	if err := ensureDir(path); err != nil {
 		return err
 	}

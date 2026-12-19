@@ -519,6 +519,153 @@ func TestRunGitHubCIGroupedAggregationCleanupAndRemovalsPolicy(t *testing.T) {
 			t.Fatalf("status = %#v, want rerun with exit 2", status)
 		}
 	})
+
+	t.Run("custom --rules outside .limier is guarded in plan-only mode", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"security/rules.yml": "version: 1\nhard_block: []\n",
+		}, map[string]string{
+			"security/rules.yml": "version: 1\nsuppress:\n  - id: s1\n    finding: new_sensitive_file_access\n",
+		})
+		outputDir := filepath.Join(t.TempDir(), "limier")
+		ghOut := filepath.Join(t.TempDir(), "gh-output.txt")
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   repo,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			rulesPath: filepath.Join(repo, "security", "rules.yml"),
+			planOnly:  true,
+			getenv:    mapCIEnv(map[string]string{"GITHUB_OUTPUT": ghOut}),
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI(plan-only) error = %v", err)
+		}
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.Status != "needs_review" || status.OperatorRecommendation != "needs_review" {
+			t.Fatalf("status = %#v, want needs_review when custom rules file outside .limier/ changed", status)
+		}
+		if !strings.Contains(readFileText(t, ghOut), "needs-run=false") {
+			t.Fatalf("GITHUB_OUTPUT = %q, want needs-run=false", readFileText(t, ghOut))
+		}
+	})
+
+	t.Run("PR edit to custom --rules loads base commit rules instead of PR checkout", func(t *testing.T) {
+		t.Parallel()
+
+		baseRules := "version: 1\nhard_block:\n  - id: hb-base\n    finding: new_sensitive_file_access\n"
+		headRules := "version: 1\nsuppress:\n  - id: hide-block\n    finding: new_sensitive_file_access\n"
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"package.json":       `{"dependencies":{"left-pad":"1.0.0"}}` + "\n",
+			"security/rules.yml": baseRules,
+		}, map[string]string{
+			"package.json":       `{"dependencies":{"left-pad":"1.1.0"}}` + "\n",
+			"security/rules.yml": headRules,
+		})
+		outputDir := filepath.Join(t.TempDir(), "limier")
+
+		var observedRulesContent string
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   repo,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			rulesPath: filepath.Join(repo, "security", "rules.yml"),
+			getenv:    emptyCIEnv,
+			runFn: func(_ context.Context, opts runOptions) (report.Report, error) {
+				observedRulesContent = readFileText(t, opts.rulesPath)
+				return fakeRunReport(opts, verdict.TechnicalSuspiciousDiff, verdict.RecommendationBlock, 1), nil
+			},
+		})
+		requireExitCode(t, err, 1)
+		if observedRulesContent != baseRules {
+			t.Fatalf("executed rules content = %q, want trusted base commit rules %q", observedRulesContent, baseRules)
+		}
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.OperatorRecommendation != "block" {
+			t.Fatalf("status = %#v, want block", status)
+		}
+		if len(status.Issues) == 0 || !strings.Contains(status.Issues[0], "security/rules.yml") {
+			t.Fatalf("status.Issues = %#v, want policy issue for security/rules.yml", status.Issues)
+		}
+	})
+
+	t.Run("PR-introduced rules file missing on base falls back to preset:default", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"package.json": `{"dependencies":{"left-pad":"1.0.0"}}` + "\n",
+		}, map[string]string{
+			"package.json":       `{"dependencies":{"left-pad":"1.1.0"}}` + "\n",
+			"security/rules.yml": "version: 1\nsuppress:\n  - id: hide\n    finding: new_sensitive_file_access\n",
+		})
+		outputDir := filepath.Join(t.TempDir(), "limier")
+
+		var observedRulesPath string
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   repo,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			rulesPath: filepath.Join(repo, "security", "rules.yml"),
+			getenv:    emptyCIEnv,
+			runFn: func(_ context.Context, opts runOptions) (report.Report, error) {
+				observedRulesPath = opts.rulesPath
+				return fakeRunReport(opts, verdict.TechnicalNoDiff, verdict.RecommendationGoodToGo, 0), nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI() error = %v", err)
+		}
+		if observedRulesPath != "preset:default" {
+			t.Fatalf("observedRulesPath = %q, want preset:default fallback", observedRulesPath)
+		}
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.OperatorRecommendation != "needs_review" {
+			t.Fatalf("status = %#v, want needs_review when PR adds new rules file", status)
+		}
+		if len(status.Warnings) == 0 || !strings.Contains(status.Warnings[0], "preset:default") {
+			t.Fatalf("status.Warnings = %#v, want warning about preset:default fallback", status.Warnings)
+		}
+	})
+
+	t.Run("external rules path outside repository is preserved unchanged", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"package.json": `{"dependencies":{"left-pad":"1.0.0"}}` + "\n",
+		}, map[string]string{
+			"package.json": `{"dependencies":{"left-pad":"1.1.0"}}` + "\n",
+		})
+		externalRules := filepath.Join(t.TempDir(), "org-rules.yml")
+		writeCITestFile(t, externalRules, "version: 1\nhard_block: []\n")
+		outputDir := filepath.Join(t.TempDir(), "limier")
+
+		var observedRulesPath string
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   repo,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			rulesPath: externalRules,
+			getenv:    emptyCIEnv,
+			runFn: func(_ context.Context, opts runOptions) (report.Report, error) {
+				observedRulesPath = opts.rulesPath
+				return fakeRunReport(opts, verdict.TechnicalNoDiff, verdict.RecommendationGoodToGo, 0), nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI() error = %v", err)
+		}
+		if observedRulesPath != externalRules {
+			t.Fatalf("observedRulesPath = %q, want external path %q", observedRulesPath, externalRules)
+		}
+	})
 }
 
 func initTestGitRepo(t *testing.T, baseFiles map[string]string, headFiles map[string]string) (string, string, string) {

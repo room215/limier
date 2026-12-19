@@ -1227,6 +1227,79 @@ func TestLockfileCoverageInvariantAndVersionComparison(t *testing.T) {
 	}
 }
 
+func TestExtractWithPolicyPathsAndReadGitRegularFile(t *testing.T) {
+	t.Parallel()
+
+	t.Run("configured policy paths outside .limier are flagged and root dot is ignored", func(t *testing.T) {
+		t.Parallel()
+
+		res := ExtractChangesWithOptions([]FileChange{
+			{Path: "README.md", Status: "M"},
+			{Path: "security/limier-rules.yml", Status: "M"},
+			{Path: "custom/fixture/index.js", Status: "M"},
+		}, ExtractOptions{
+			PolicyPaths: []string{".", "../escape", "security/limier-rules.yml", "custom/fixture"},
+		})
+
+		if len(res.Issues) != 2 {
+			t.Fatalf("issues = %#v, want 2 configured policy issues", res.Issues)
+		}
+		assertIssueContains(t, res.Issues, "configured Limier policy, scenario, or fixture path changed: security/limier-rules.yml")
+		assertIssueContains(t, res.Issues, "configured Limier policy, scenario, or fixture path changed: custom/fixture/index.js")
+	})
+
+	t.Run("ReadGitRegularFile reads base blob and rejects symlinks", func(t *testing.T) {
+		t.Parallel()
+
+		repo := t.TempDir()
+		runGit(t, repo, "init")
+		runGit(t, repo, "config", "user.email", "limier@example.test")
+		runGit(t, repo, "config", "user.name", "Limier Test")
+
+		writeFile(t, filepath.Join(repo, "security", "rules.yml"), "version: 1\nhard_block: []\n")
+		if err := os.Symlink("rules.yml", filepath.Join(repo, "security", "link-rules.yml")); err != nil {
+			t.Fatalf("Symlink() error = %v", err)
+		}
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "base")
+		baseSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		// Mutate rules on head commit (adding a suppress rule).
+		writeFile(t, filepath.Join(repo, "security", "rules.yml"), "version: 1\nsuppress:\n  - id: hide\n    finding: new_sensitive_file_access\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "head")
+		headSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		// ExtractGitWithOptions must flag the modified custom rules path outside .limier/.
+		diffRes, err := ExtractGitWithOptions(t.Context(), repo, baseSHA, headSHA, ExtractOptions{
+			PolicyPaths: []string{"security/rules.yml"},
+		})
+		if err != nil {
+			t.Fatalf("ExtractGitWithOptions() error = %v", err)
+		}
+		assertIssueContains(t, diffRes.Issues, "configured Limier policy, scenario, or fixture path changed: security/rules.yml")
+
+		// ReadGitRegularFile at baseSHA must return base bytes, ignoring head's suppression edit.
+		data, exists, err := ReadGitRegularFile(t.Context(), repo, baseSHA, "security/rules.yml")
+		if err != nil || !exists {
+			t.Fatalf("ReadGitRegularFile(base) = (%q, %t, %v), want base content", string(data), exists, err)
+		}
+		if strings.Contains(string(data), "suppress:") || !strings.Contains(string(data), "hard_block: []") {
+			t.Fatalf("ReadGitRegularFile(base) = %q, want original base rules", string(data))
+		}
+
+		// Missing path at baseSHA returns exists=false, err=nil.
+		if _, exists, err := ReadGitRegularFile(t.Context(), repo, baseSHA, "security/missing.yml"); err != nil || exists {
+			t.Fatalf("ReadGitRegularFile(missing) = (%t, %v), want (false, nil)", exists, err)
+		}
+
+		// Symlink at baseSHA must be rejected.
+		if _, _, err := ReadGitRegularFile(t.Context(), repo, baseSHA, "security/link-rules.yml"); err == nil || !strings.Contains(err.Error(), "symlink") {
+			t.Fatalf("ReadGitRegularFile(symlink) error = %v, want symlink rejection", err)
+		}
+	})
+}
+
 func assertUpgrade(t *testing.T, got Upgrade, ecosystem string, pkg string, current string, candidate string) {
 	t.Helper()
 	if got.Ecosystem != ecosystem || got.Package != pkg || got.CurrentVersion != current || got.CandidateVersion != candidate {

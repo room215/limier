@@ -75,9 +75,22 @@ var (
 	workflowPolicyPattern   = regexp.MustCompile(`^\.github/workflows/(limier|dependency-review).*\.ya?ml$`)
 )
 
+type ExtractOptions struct {
+	// PolicyPaths are additional repository-relative file or directory paths
+	// (such as custom --rules, --scenario, or --fixture paths) whose modification
+	// in the git diff must be flagged as a manual-review policy issue.
+	PolicyPaths []string
+}
+
 // ExtractGit inspects the git diff between baseRef and headRef in repoDir and
 // extracts comparable dependency upgrades, manual-review issues, and removals.
 func ExtractGit(ctx context.Context, repoDir string, baseRef string, headRef string) (Result, error) {
+	return ExtractGitWithOptions(ctx, repoDir, baseRef, headRef, ExtractOptions{})
+}
+
+// ExtractGitWithOptions inspects the git diff between baseRef and headRef in repoDir
+// with additional caller-configured policy paths guarded against PR modification.
+func ExtractGitWithOptions(ctx context.Context, repoDir string, baseRef string, headRef string, opts ExtractOptions) (Result, error) {
 	if strings.TrimSpace(repoDir) == "" {
 		repoDir = "."
 	}
@@ -114,10 +127,11 @@ func ExtractGit(ctx context.Context, repoDir string, baseRef string, headRef str
 		return Result{}, err
 	}
 
+	policyPaths := normalizePolicyPaths(opts.PolicyPaths)
 	changes := make([]FileChange, 0, len(entries))
 	for _, entry := range entries {
 		isSubmodule := entry.oldMode == "160000" || entry.newMode == "160000"
-		classified := classifyFilePath(entry.path)
+		classified := classifyFilePathWithPolicies(entry.path, policyPaths)
 		if !isSubmodule && classified.role == roleNone {
 			continue
 		}
@@ -149,7 +163,7 @@ func ExtractGit(ctx context.Context, repoDir string, baseRef string, headRef str
 		changes = append(changes, change)
 	}
 
-	result := ExtractChanges(changes)
+	result := ExtractChangesWithOptions(changes, ExtractOptions{PolicyPaths: policyPaths})
 	result.BaseSHA = baseSHA
 	result.HeadSHA = headSHA
 	if warning != "" {
@@ -158,9 +172,74 @@ func ExtractGit(ctx context.Context, repoDir string, baseRef string, headRef str
 	return result, nil
 }
 
+// ReadGitRegularFile reads a regular blob from commitRef at repoRelPath without
+// following symlinks or reading from the untrusted working tree.
+func ReadGitRegularFile(ctx context.Context, repoDir string, commitRef string, repoRelPath string) ([]byte, bool, error) {
+	if strings.TrimSpace(repoDir) == "" {
+		repoDir = "."
+	}
+	absRepoDir, err := filepath.Abs(repoDir)
+	if err != nil {
+		return nil, false, fmt.Errorf("resolve repository path %q: %w", repoDir, err)
+	}
+
+	commitRef = strings.TrimSpace(commitRef)
+	if err := validateGitRef("commit", commitRef); err != nil {
+		return nil, false, err
+	}
+
+	cleanRel, ok := cleanRepoRelativePath(repoRelPath)
+	if !ok {
+		return nil, false, fmt.Errorf("invalid repository-relative path %q", repoRelPath)
+	}
+
+	cmd := gitCommand(ctx, absRepoDir, "ls-tree", "-z", commitRef, "--", cleanRel)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, false, fmt.Errorf("git ls-tree %s %q: %w (stderr: %s)", commitRef, cleanRel, err, strings.TrimSpace(stderr.String()))
+	}
+
+	raw := bytes.TrimRight(stdout.Bytes(), "\x00")
+	if len(raw) == 0 {
+		return nil, false, nil
+	}
+
+	// Format: <mode> <type> <hash>\t<path>
+	entry := string(bytes.Split(raw, []byte{0})[0])
+	meta, entryPath, ok := strings.Cut(entry, "\t")
+	if !ok || entryPath != cleanRel {
+		return nil, false, nil
+	}
+	fields := strings.Fields(meta)
+	if len(fields) < 3 {
+		return nil, false, fmt.Errorf("malformed git ls-tree metadata %q for %q", meta, cleanRel)
+	}
+	mode, objType, blobHash := fields[0], fields[1], fields[2]
+	if mode == "120000" {
+		return nil, false, fmt.Errorf("git path %q at %s is a symlink, which is not allowed", cleanRel, commitRef)
+	}
+	if objType != "blob" {
+		return nil, false, fmt.Errorf("git path %q at %s is %s, want regular file", cleanRel, commitRef, objType)
+	}
+
+	content, err := gitCatFileBlob(ctx, absRepoDir, blobHash)
+	if err != nil {
+		return nil, false, fmt.Errorf("read %q at %s: %w", cleanRel, commitRef, err)
+	}
+	return content, true, nil
+}
+
 // ExtractChanges parses a set of base/head dependency file changes without
 // invoking git, making parser behavior directly unit-testable.
 func ExtractChanges(changes []FileChange) Result {
+	return ExtractChangesWithOptions(changes, ExtractOptions{})
+}
+
+// ExtractChangesWithOptions parses base/head changes while guarding additional
+// repository-relative policy, scenario, or fixture paths.
+func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result {
 	var (
 		npmChanges   []FileChange
 		pipChanges   []FileChange
@@ -168,6 +247,7 @@ func ExtractChanges(changes []FileChange) Result {
 		depFilesSeen = map[string]struct{}{}
 		result       Result
 	)
+	policyPaths := normalizePolicyPaths(opts.PolicyPaths)
 
 	for _, change := range changes {
 		if change.OldMode == "160000" || change.NewMode == "160000" {
@@ -179,7 +259,7 @@ func ExtractChanges(changes []FileChange) Result {
 			continue
 		}
 
-		c := classifyFilePath(change.Path)
+		c := classifyFilePathWithPolicies(change.Path, policyPaths)
 		if c.role == roleNone {
 			continue
 		}
@@ -196,10 +276,14 @@ func ExtractChanges(changes []FileChange) Result {
 
 		switch c.role {
 		case roleUnsupported:
+			msg := fmt.Sprintf("unsupported dependency, vendored, or policy file changed: %s", change.Path)
+			if c.kind == "configured_policy" {
+				msg = fmt.Sprintf("configured Limier policy, scenario, or fixture path changed: %s", change.Path)
+			}
 			result.Issues = append(result.Issues, Issue{
 				Ecosystem: c.ecosystem,
 				File:      change.Path,
-				Message:   fmt.Sprintf("unsupported dependency, vendored, or policy file changed: %s", change.Path),
+				Message:   msg,
 			})
 		case roleManifest, roleLockfile:
 			switch c.ecosystem {
@@ -222,6 +306,58 @@ func ExtractChanges(changes []FileChange) Result {
 	result.Issues = deduplicateAndSortIssues(result.Issues)
 	result.Removals = deduplicateAndSortRemovals(result.Removals)
 	return result
+}
+
+func cleanRepoRelativePath(raw string) (string, bool) {
+	trimmed := strings.TrimSpace(strings.ReplaceAll(raw, "\\", "/"))
+	if trimmed == "" || strings.HasPrefix(trimmed, "/") {
+		return "", false
+	}
+	clean := path.Clean(trimmed)
+	clean = strings.TrimPrefix(clean, "./")
+	if clean == "" || clean == "." || clean == ".." || strings.HasPrefix(clean, "../") {
+		return "", false
+	}
+	return clean, true
+}
+
+func normalizePolicyPaths(rawPaths []string) []string {
+	seen := map[string]struct{}{}
+	var out []string
+	for _, raw := range rawPaths {
+		clean, ok := cleanRepoRelativePath(raw)
+		if !ok {
+			continue
+		}
+		if _, dup := seen[clean]; dup {
+			continue
+		}
+		seen[clean] = struct{}{}
+		out = append(out, clean)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func matchesPolicyPath(cleanPath string, policyPaths []string) bool {
+	for _, p := range policyPaths {
+		if cleanPath == p || strings.HasPrefix(cleanPath, p+"/") {
+			return true
+		}
+	}
+	return false
+}
+
+func classifyFilePathWithPolicies(filePath string, policyPaths []string) classifiedFile {
+	clean := path.Clean(strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/")))
+	clean = strings.TrimPrefix(clean, "./")
+	if clean == "" || clean == "." {
+		return classifiedFile{}
+	}
+	if matchesPolicyPath(clean, policyPaths) {
+		return classifiedFile{role: roleUnsupported, kind: "configured_policy"}
+	}
+	return classifyFilePath(clean)
 }
 
 func classifyFilePath(filePath string) classifiedFile {

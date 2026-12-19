@@ -16,6 +16,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,9 +28,11 @@ const (
 	bpftraceReadyMarkerPrefix = "LIMIER_READY"
 	bpftraceEventMarkerPrefix = "LIMIER_EVENT"
 	bpftraceFieldMarkerPrefix = "LIMIER_FIELD"
+	bpftraceArgvMarkerPrefix  = "LIMIER_ARG"
 	bpftraceEndMarkerPrefix   = "LIMIER_END"
 	bpftraceSyncMarkerPrefix  = "LIMIER_SYNC"
 	bpftraceStartTimeout      = 10 * time.Second
+	bpftraceProbeCheckTimeout = 5 * time.Second
 	bpftraceDrainGrace        = 250 * time.Millisecond
 	bpftraceSyncedDrainGrace  = 50 * time.Millisecond
 	bpftraceStderrLimit       = 64 * 1024
@@ -57,24 +60,41 @@ const (
 )
 
 type probeConfig struct {
-	execMode         execProbeMode
-	hasTCPv4         bool
-	hasTCPv6         bool
-	hasInetDgramConn bool
-	hasUDPConn4      bool
-	hasUDPConn6      bool
-	hasUDPSend4      bool
-	hasUDPSend6      bool
-	fileMode         fileProbeMode
-	hasOpenKprobe    bool
-	hasOpenat2Kprobe bool
+	execMode                 execProbeMode
+	hasTCPv4                 bool
+	hasTCPv6                 bool
+	hasInetDgramConn         bool
+	hasUDPConn4              bool
+	hasUDPConn6              bool
+	hasUDPSend4              bool
+	hasUDPSend6              bool
+	fileMode                 fileProbeMode
+	hasOpenKprobe            bool
+	hasOpenat2Kprobe         bool
+	hasTaskFSPwd             bool
+	securityFileOpenPathExpr string
 }
 
 func (p probeConfig) summary() string {
 	return fmt.Sprintf(
-		"exec=%s tcp4=%t tcp6=%t dgramconn=%t udpconn4=%t udpconn6=%t udpsend4=%t udpsend6=%t file=%s open=%t openat2=%t",
-		p.execMode, p.hasTCPv4, p.hasTCPv6, p.hasInetDgramConn, p.hasUDPConn4, p.hasUDPConn6, p.hasUDPSend4, p.hasUDPSend6, p.fileMode, p.hasOpenKprobe, p.hasOpenat2Kprobe,
+		"exec=%s tcp4=%t tcp6=%t dgramconn=%t udpconn4=%t udpconn6=%t udpsend4=%t udpsend6=%t file=%s open=%t openat2=%t taskpwd=%t secopen=%t",
+		p.execMode, p.hasTCPv4, p.hasTCPv6, p.hasInetDgramConn, p.hasUDPConn4, p.hasUDPConn6, p.hasUDPSend4, p.hasUDPSend6, p.fileMode, p.hasOpenKprobe, p.hasOpenat2Kprobe, p.hasTaskFSPwd, p.securityFileOpenPathExpr != "",
 	)
+}
+
+type pendingExec struct {
+	pid        uint64
+	tid        uint64
+	nsecs      int64
+	executable string
+	rawArgv    string
+	timestamp  time.Time
+	confirmed  bool
+}
+
+type earlyExecOK struct {
+	tid   uint64
+	nsecs int64
 }
 
 type bpftraceFactory struct{}
@@ -93,6 +113,7 @@ type bpftraceSession struct {
 	readyMarker string
 	eventPrefix string
 	fieldMarker string
+	argvMarker  string
 	endMarker   string
 	cmd         *exec.Cmd
 	stderr      *limitedSyncBuffer
@@ -100,22 +121,28 @@ type bpftraceSession struct {
 	stdoutDone  chan struct{}
 	readyCh     chan struct{}
 
-	mu               sync.Mutex
-	readyOnce        sync.Once
-	readyWall        time.Time
-	readyNsecs       int64
-	hasReadyTS       bool
-	capturing        bool
-	stepShellStarted bool
-	activeStep       string
-	stepEvents       []Event
-	unmatchedLines   []string
-	syncToken        string
-	syncCh           chan struct{}
-	stepSynced       bool
-	stdoutErr        error
-	waitErr          error
-	closed           bool
+	mu                    sync.Mutex
+	readyOnce             sync.Once
+	readyWall             time.Time
+	readyNsecs            int64
+	hasReadyTS            bool
+	capturing             bool
+	stepShellStarted      bool
+	activeStep            string
+	stepEvents            []Event
+	pendingExecByTid      map[uint64]*pendingExec
+	pendingExecTidsByPid  map[uint64][]uint64
+	earlyExecOKByPid      map[uint64][]earlyExecOK
+	lastPendingExecTid    uint64
+	hasLastPendingExec    bool
+	lastAppendedExecEvent bool
+	unmatchedLines        []string
+	syncToken             string
+	syncCh                chan struct{}
+	stepSynced            bool
+	stdoutErr             error
+	waitErr               error
+	closed                bool
 }
 
 type bpftraceStepCapture struct {
@@ -239,9 +266,10 @@ func startBpftraceSession(ctx context.Context, binary string, cgroupPath string,
 	readyMarker := bpftraceReadyMarkerPrefix + "_" + nonce
 	eventMarker := bpftraceEventMarkerPrefix + "_" + nonce
 	fieldMarker := bpftraceFieldMarkerPrefix + "_" + nonce
+	argvMarker := bpftraceArgvMarkerPrefix + "_" + nonce
 	endMarker := bpftraceEndMarkerPrefix + "_" + nonce
 	eventPrefix := eventMarker + "\t"
-	probes := detectProbeConfig()
+	probes := detectProbeConfig(binary)
 	normWorkdir := NormalizeWorkdir(workdir)
 
 	scriptFile, err := os.CreateTemp("", "limier-bpftrace-*.bt")
@@ -250,7 +278,7 @@ func startBpftraceSession(ctx context.Context, binary string, cgroupPath string,
 	}
 
 	scriptPath := scriptFile.Name()
-	if _, err := scriptFile.WriteString(buildBpftraceScript(cgroupPath, normWorkdir, readyMarker, eventMarker, fieldMarker, endMarker, probes)); err != nil {
+	if _, err := scriptFile.WriteString(buildBpftraceScript(cgroupPath, normWorkdir, readyMarker, eventMarker, fieldMarker, argvMarker, endMarker, probes)); err != nil {
 		_ = scriptFile.Close()
 		_ = os.Remove(scriptPath)
 		return nil, fmt.Errorf("write bpftrace script %q: %w", scriptPath, err)
@@ -281,6 +309,7 @@ func startBpftraceSession(ctx context.Context, binary string, cgroupPath string,
 		readyMarker: readyMarker,
 		eventPrefix: eventPrefix,
 		fieldMarker: fieldMarker,
+		argvMarker:  argvMarker,
 		endMarker:   endMarker,
 		cmd:         cmd,
 		stderr:      newLimitedSyncBuffer(bpftraceStderrLimit),
@@ -439,6 +468,12 @@ func (s *bpftraceSession) beginStep(stepName string) {
 	s.stepShellStarted = false
 	s.activeStep = stepName
 	s.stepEvents = nil
+	s.pendingExecByTid = map[uint64]*pendingExec{}
+	s.pendingExecTidsByPid = map[uint64][]uint64{}
+	s.earlyExecOKByPid = map[uint64][]earlyExecOK{}
+	s.lastPendingExecTid = 0
+	s.hasLastPendingExec = false
+	s.lastAppendedExecEvent = false
 	s.syncToken = ""
 	s.syncCh = nil
 	s.stepSynced = false
@@ -449,16 +484,27 @@ func (s *bpftraceSession) finishStep() ([]Event, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
+	s.flushConfirmedPendingExecsLocked()
+
 	s.capturing = false
 	s.syncToken = ""
 	s.syncCh = nil
 	s.stepSynced = false
+	s.pendingExecByTid = nil
+	s.pendingExecTidsByPid = nil
+	s.earlyExecOKByPid = nil
+	s.lastPendingExecTid = 0
+	s.hasLastPendingExec = false
+	s.lastAppendedExecEvent = false
 
 	events := make([]Event, len(s.stepEvents))
 	copy(events, s.stepEvents)
 	for i := range events {
 		if events[i].Kind == EventKindProcessExec {
 			events[i].Command = strings.TrimRight(events[i].Command, "\r\n")
+			if len(events[i].Argv) > 0 {
+				events[i].Argv[len(events[i].Argv)-1] = strings.TrimRight(events[i].Argv[len(events[i].Argv)-1], "\r\n")
+			}
 		}
 	}
 	s.stepEvents = nil
@@ -588,7 +634,10 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 		s.recordReady(line)
 	case s.endMarker != "" && line == s.endMarker:
 		s.mu.Lock()
+		s.flushConfirmedPendingExecsLocked()
 		s.capturing = false
+		s.hasLastPendingExec = false
+		s.lastAppendedExecEvent = false
 		s.mu.Unlock()
 	case strings.HasPrefix(line, s.eventPrefix):
 		// Splitting on the per-session random eventPrefix safely separates multi-CPU interleaved
@@ -599,52 +648,21 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 				continue
 			}
 
-			event, keep, err := s.parseEvent(segment)
-			if err != nil {
-				s.mu.Lock()
-				if s.capturing && s.stdoutErr == nil {
-					s.stdoutErr = err
-				}
-				s.mu.Unlock()
-				continue
-			}
-			if !keep {
-				continue
-			}
-
-			s.mu.Lock()
-			if s.capturing {
-				if event.Kind == EventKindProcessExec && s.syncToken != "" && strings.Contains(event.Command, s.syncToken) {
-					s.stepSynced = true
-					if s.syncCh != nil {
-						close(s.syncCh)
-						s.syncCh = nil
-					}
-					s.mu.Unlock()
-					continue
-				}
-				if event.Kind == EventKindProcessExec && !isRuncInitExec(event) {
-					s.stepShellStarted = true
-				}
-				// Suppress runc's own UID lookup of /etc/passwd during container exec bootstrap
-				// or sync-barrier teardown so it cannot mask a package reading /etc/passwd inside the step.
-				if event.Kind == EventKindFileAccess &&
-					event.Path == "/etc/passwd" &&
-					event.Access == FileAccessRead &&
-					event.Process == "runc:[2:INIT]" &&
-					(!s.stepShellStarted || s.syncToken != "") {
-					s.mu.Unlock()
-					continue
-				}
-				event.Step = s.activeStep
-				s.stepEvents = append(s.stepEvents, event)
-			}
-			s.mu.Unlock()
+			s.handleEventSegment(segment)
 		}
 	default:
-		// Multi-line argv values from join(..., " ") appear as continuation lines without a prefix.
+		// Multi-line argv values from join(..., argvMarker) appear as continuation lines without a prefix.
 		s.mu.Lock()
-		if s.capturing && len(s.stepEvents) > 0 && s.stepEvents[len(s.stepEvents)-1].Kind == EventKindProcessExec {
+		if s.capturing && s.hasLastPendingExec {
+			if pending := s.pendingExecByTid[s.lastPendingExecTid]; pending != nil && len(pending.rawArgv) < bpftraceCommandLimit {
+				addition := "\n" + line
+				remaining := bpftraceCommandLimit - len(pending.rawArgv)
+				if len(addition) > remaining {
+					addition = addition[:remaining]
+				}
+				pending.rawArgv += addition
+			}
+		} else if s.capturing && s.lastAppendedExecEvent && len(s.stepEvents) > 0 && s.stepEvents[len(s.stepEvents)-1].Kind == EventKindProcessExec {
 			last := &s.stepEvents[len(s.stepEvents)-1]
 			if len(last.Command) < bpftraceCommandLimit {
 				addition := "\n" + line
@@ -653,12 +671,309 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 					addition = addition[:remaining]
 				}
 				last.Command += addition
+				if len(last.Argv) > 0 {
+					last.Argv[len(last.Argv)-1] += addition
+				}
 			}
 		} else if strings.TrimSpace(line) != "" && len(s.unmatchedLines) < bpftraceUnmatchedLimit {
 			s.unmatchedLines = append(s.unmatchedLines, line)
 		}
 		s.mu.Unlock()
 	}
+}
+
+func (s *bpftraceSession) handleEventSegment(segment string) {
+	recordType, rest, ok := strings.Cut(segment, "\t")
+	if !ok {
+		s.recordStdoutErr(fmt.Errorf("parse bpftrace event %q: missing event type separator", segment))
+		return
+	}
+
+	s.mu.Lock()
+	hasReadyTS := s.hasReadyTS
+	readyWall := s.readyWall
+	readyNsecs := s.readyNsecs
+	s.mu.Unlock()
+
+	switch recordType {
+	case "exec_enter":
+		pending, err := parseBpftraceExecEnter(rest, hasReadyTS, readyWall, readyNsecs)
+		if err != nil {
+			s.recordStdoutErr(err)
+			return
+		}
+		s.mu.Lock()
+		if s.capturing {
+			s.flushConfirmedPendingExecsLocked()
+			s.recordPendingExecLocked(pending)
+		}
+		s.mu.Unlock()
+	case "exec_ok":
+		nsecs, pid, tid, err := parseBpftraceExecStatus(rest)
+		if err != nil {
+			s.recordStdoutErr(err)
+			return
+		}
+		s.mu.Lock()
+		if s.capturing {
+			s.flushConfirmedPendingExecsLocked()
+			s.hasLastPendingExec = false
+			s.lastAppendedExecEvent = false
+			s.confirmPendingExecLocked(pid, tid, nsecs)
+		}
+		s.mu.Unlock()
+	case "exec_fail":
+		_, pid, tid, err := parseBpftraceExecStatus(rest)
+		if err != nil {
+			s.recordStdoutErr(err)
+			return
+		}
+		s.mu.Lock()
+		if s.capturing {
+			s.flushConfirmedPendingExecsLocked()
+			s.hasLastPendingExec = false
+			s.lastAppendedExecEvent = false
+			s.dropPendingExecLocked(pid, tid)
+		}
+		s.mu.Unlock()
+	case "exec":
+		event, keep, err := parseBpftraceExecEvent(rest, s.argvMarker, hasReadyTS, readyWall, readyNsecs)
+		if err != nil {
+			s.recordStdoutErr(err)
+			return
+		}
+		if !keep {
+			return
+		}
+		s.mu.Lock()
+		if s.capturing {
+			s.flushConfirmedPendingExecsLocked()
+			s.hasLastPendingExec = false
+			s.lastAppendedExecEvent = s.commitExecEventLocked(event)
+		}
+		s.mu.Unlock()
+	case "net":
+		s.mu.Lock()
+		if s.capturing {
+			s.flushConfirmedPendingExecsLocked()
+			s.hasLastPendingExec = false
+			s.lastAppendedExecEvent = false
+		}
+		s.mu.Unlock()
+		event, keep, err := parseBpftraceNetEvent(rest, hasReadyTS, readyWall, readyNsecs)
+		if err != nil {
+			s.recordStdoutErr(err)
+			return
+		}
+		if !keep {
+			return
+		}
+		s.mu.Lock()
+		if s.capturing {
+			event.Step = s.activeStep
+			s.stepEvents = append(s.stepEvents, event)
+		}
+		s.mu.Unlock()
+	case "file":
+		s.mu.Lock()
+		if s.capturing {
+			s.flushConfirmedPendingExecsLocked()
+			s.hasLastPendingExec = false
+			s.lastAppendedExecEvent = false
+		}
+		s.mu.Unlock()
+		event, keep, err := parseBpftraceFileEvent(rest, s.workdir, s.fieldMarker, hasReadyTS, readyWall, readyNsecs)
+		if err != nil {
+			s.recordStdoutErr(err)
+			return
+		}
+		if !keep {
+			return
+		}
+		s.mu.Lock()
+		if s.capturing {
+			// Suppress runc's own UID lookup of /etc/passwd during container exec bootstrap
+			// or sync-barrier teardown so it cannot mask a package reading /etc/passwd inside the step.
+			if event.Path == "/etc/passwd" &&
+				event.Access == FileAccessRead &&
+				event.Process == "runc:[2:INIT]" &&
+				(!s.stepShellStarted || s.syncToken != "") {
+				s.mu.Unlock()
+				return
+			}
+			event.Step = s.activeStep
+			s.stepEvents = append(s.stepEvents, event)
+		}
+		s.mu.Unlock()
+	default:
+		s.recordStdoutErr(fmt.Errorf("parse bpftrace event %q: unknown record type %q", segment, recordType))
+	}
+}
+
+func (s *bpftraceSession) recordStdoutErr(err error) {
+	s.mu.Lock()
+	if s.capturing && s.stdoutErr == nil {
+		s.stdoutErr = err
+	}
+	s.mu.Unlock()
+}
+
+func (s *bpftraceSession) ensurePendingMapsLocked() {
+	if s.pendingExecByTid == nil {
+		s.pendingExecByTid = map[uint64]*pendingExec{}
+	}
+	if s.pendingExecTidsByPid == nil {
+		s.pendingExecTidsByPid = map[uint64][]uint64{}
+	}
+	if s.earlyExecOKByPid == nil {
+		s.earlyExecOKByPid = map[uint64][]earlyExecOK{}
+	}
+}
+
+func (s *bpftraceSession) recordPendingExecLocked(pending *pendingExec) {
+	s.ensurePendingMapsLocked()
+
+	// Check if a multi-CPU out-of-order exec_ok already arrived for this process.
+	if earlyList := s.earlyExecOKByPid[pending.pid]; len(earlyList) > 0 {
+		matchedIdx := -1
+		for i, okRec := range earlyList {
+			if (okRec.tid == pending.tid || okRec.tid == pending.pid) && okRec.nsecs >= pending.nsecs {
+				matchedIdx = i
+				break
+			}
+		}
+		if matchedIdx >= 0 {
+			pending.confirmed = true
+			earlyList = append(earlyList[:matchedIdx], earlyList[matchedIdx+1:]...)
+			if len(earlyList) == 0 {
+				delete(s.earlyExecOKByPid, pending.pid)
+			} else {
+				s.earlyExecOKByPid[pending.pid] = earlyList
+			}
+		}
+	}
+
+	if pending.confirmed && s.syncToken != "" && strings.Contains(pending.rawArgv, s.syncToken) {
+		s.clearPendingForPidLocked(pending.pid)
+		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp)
+		s.commitExecEventLocked(event)
+		s.hasLastPendingExec = false
+		s.lastAppendedExecEvent = false
+		return
+	}
+
+	s.pendingExecByTid[pending.tid] = pending
+	tids := s.pendingExecTidsByPid[pending.pid]
+	found := false
+	for _, existing := range tids {
+		if existing == pending.tid {
+			found = true
+			break
+		}
+	}
+	if !found {
+		s.pendingExecTidsByPid[pending.pid] = append(tids, pending.tid)
+	}
+	s.lastPendingExecTid = pending.tid
+	s.hasLastPendingExec = true
+	s.lastAppendedExecEvent = false
+}
+
+func (s *bpftraceSession) confirmPendingExecLocked(pid uint64, tid uint64, nsecs int64) {
+	s.ensurePendingMapsLocked()
+
+	pending := s.pendingExecByTid[tid]
+	if pending == nil {
+		// Handle de_thread(): a worker thread (tid != pid) succeeding in execve assumes tid == pid.
+		tids := s.pendingExecTidsByPid[pid]
+		for i := len(tids) - 1; i >= 0; i-- {
+			if candidate := s.pendingExecByTid[tids[i]]; candidate != nil {
+				pending = candidate
+				break
+			}
+		}
+	}
+	if pending == nil {
+		s.earlyExecOKByPid[pid] = append(s.earlyExecOKByPid[pid], earlyExecOK{tid: tid, nsecs: nsecs})
+		return
+	}
+
+	// Successful execve replaces the entire process image and terminates sibling threads.
+	s.clearPendingForPidLocked(pid)
+	event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp)
+	s.commitExecEventLocked(event)
+}
+
+func (s *bpftraceSession) dropPendingExecLocked(pid uint64, tid uint64) {
+	if s.pendingExecByTid == nil {
+		return
+	}
+	delete(s.pendingExecByTid, tid)
+	tids := s.pendingExecTidsByPid[pid]
+	if len(tids) == 0 {
+		return
+	}
+	filtered := tids[:0]
+	for _, existing := range tids {
+		if existing != tid {
+			filtered = append(filtered, existing)
+		}
+	}
+	if len(filtered) == 0 {
+		delete(s.pendingExecTidsByPid, pid)
+	} else {
+		s.pendingExecTidsByPid[pid] = filtered
+	}
+}
+
+func (s *bpftraceSession) clearPendingForPidLocked(pid uint64) {
+	for _, tid := range s.pendingExecTidsByPid[pid] {
+		delete(s.pendingExecByTid, tid)
+	}
+	delete(s.pendingExecTidsByPid, pid)
+}
+
+func (s *bpftraceSession) flushConfirmedPendingExecsLocked() {
+	if len(s.pendingExecByTid) == 0 {
+		return
+	}
+	var confirmed []*pendingExec
+	for _, pending := range s.pendingExecByTid {
+		if pending.confirmed {
+			confirmed = append(confirmed, pending)
+		}
+	}
+	if len(confirmed) == 0 {
+		return
+	}
+	sort.Slice(confirmed, func(i int, j int) bool {
+		if confirmed[i].nsecs != confirmed[j].nsecs {
+			return confirmed[i].nsecs < confirmed[j].nsecs
+		}
+		return confirmed[i].tid < confirmed[j].tid
+	})
+	for _, pending := range confirmed {
+		s.clearPendingForPidLocked(pending.pid)
+		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp)
+		s.commitExecEventLocked(event)
+	}
+}
+
+func (s *bpftraceSession) commitExecEventLocked(event Event) bool {
+	if s.syncToken != "" && strings.Contains(event.Command, s.syncToken) {
+		s.stepSynced = true
+		if s.syncCh != nil {
+			close(s.syncCh)
+			s.syncCh = nil
+		}
+		return false
+	}
+	if !isRuncInitExec(event) {
+		s.stepShellStarted = true
+	}
+	event.Step = s.activeStep
+	s.stepEvents = append(s.stepEvents, event)
+	return true
 }
 
 func (s *bpftraceSession) diagnosticSummary() string {
@@ -691,32 +1006,70 @@ func (s *bpftraceSession) recordReady(line string) {
 	})
 }
 
-func (s *bpftraceSession) parseEvent(payload string) (Event, bool, error) {
-	s.mu.Lock()
-	hasReadyTS := s.hasReadyTS
-	readyWall := s.readyWall
-	readyNsecs := s.readyNsecs
-	s.mu.Unlock()
+func parseBpftraceExecEnter(rest string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (*pendingExec, error) {
+	// Format: <nsecs>\t<pid>\t<tid>\t<executable>\t<joinedArgv>
+	parts := strings.SplitN(rest, "\t", 5)
+	if len(parts) < 4 {
+		return nil, fmt.Errorf("parse bpftrace exec_enter event %q: expected timestamp, pid, tid, and executable", rest)
+	}
 
-	return parseBpftraceEvent(payload, s.workdir, s.fieldMarker, hasReadyTS, readyWall, readyNsecs)
+	nsecs, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("parse bpftrace timestamp %q: %w", parts[0], err)
+	}
+	timestamp := resolveTimestampFromNsecs(nsecs, hasReadyTS, readyWall, readyNsecs)
+
+	pid, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("parse bpftrace exec_enter pid %q: %w", parts[1], err)
+	}
+	tid, err := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 64)
+	if err != nil {
+		return nil, fmt.Errorf("parse bpftrace exec_enter tid %q: %w", parts[2], err)
+	}
+
+	rawArgv := ""
+	if len(parts) == 5 {
+		rawArgv = parts[4]
+	}
+
+	return &pendingExec{
+		pid:        pid,
+		tid:        tid,
+		nsecs:      nsecs,
+		executable: strings.TrimSpace(parts[3]),
+		rawArgv:    rawArgv,
+		timestamp:  timestamp,
+	}, nil
 }
 
-func parseBpftraceEvent(line string, workdir string, fieldMarker string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (Event, bool, error) {
-	recordType, rest, ok := strings.Cut(line, "\t")
-	if !ok {
-		return Event{}, false, fmt.Errorf("parse bpftrace event %q: missing event type separator", line)
+func parseBpftraceExecStatus(rest string) (int64, uint64, uint64, error) {
+	// Format: <nsecs>\t<pid>\t<tid>
+	parts := strings.SplitN(rest, "\t", 3)
+	if len(parts) < 3 {
+		return 0, 0, 0, fmt.Errorf("parse bpftrace exec status %q: expected timestamp, pid, and tid", rest)
 	}
 
-	switch recordType {
-	case "exec":
-		return parseBpftraceExecEvent(rest, hasReadyTS, readyWall, readyNsecs)
-	case "net":
-		return parseBpftraceNetEvent(rest, hasReadyTS, readyWall, readyNsecs)
-	case "file":
-		return parseBpftraceFileEvent(rest, workdir, fieldMarker, hasReadyTS, readyWall, readyNsecs)
-	default:
-		return Event{}, false, fmt.Errorf("parse bpftrace event %q: unknown record type %q", line, recordType)
+	nsecs, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("parse bpftrace exec status timestamp %q: %w", parts[0], err)
 	}
+	pid, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("parse bpftrace exec status pid %q: %w", parts[1], err)
+	}
+	tid, err := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 64)
+	if err != nil {
+		return 0, 0, 0, fmt.Errorf("parse bpftrace exec status tid %q: %w", parts[2], err)
+	}
+	return nsecs, pid, tid, nil
+}
+
+func resolveTimestampFromNsecs(nsecs int64, hasReadyTS bool, readyWall time.Time, readyNsecs int64) time.Time {
+	if hasReadyTS {
+		return readyWall.Add(time.Duration(nsecs - readyNsecs)).UTC()
+	}
+	return time.Now().UTC()
 }
 
 func resolveEventTimestamp(rawNsecs string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (time.Time, error) {
@@ -724,13 +1077,33 @@ func resolveEventTimestamp(rawNsecs string, hasReadyTS bool, readyWall time.Time
 	if err != nil {
 		return time.Time{}, fmt.Errorf("parse bpftrace timestamp %q: %w", rawNsecs, err)
 	}
-	if hasReadyTS {
-		return readyWall.Add(time.Duration(nsecs - readyNsecs)).UTC(), nil
-	}
-	return time.Now().UTC(), nil
+	return resolveTimestampFromNsecs(nsecs, hasReadyTS, readyWall, readyNsecs), nil
 }
 
-func parseBpftraceExecEvent(rest string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (Event, bool, error) {
+func splitExecArgv(rawArgv string, argvMarker string) []string {
+	trimmed := strings.TrimRight(rawArgv, "\r\n")
+	if trimmed == "" || argvMarker == "" {
+		return nil
+	}
+	return strings.Split(trimmed, argvMarker)
+}
+
+func buildExecEvent(executable string, rawArgv string, argvMarker string, timestamp time.Time) Event {
+	argv := splitExecArgv(rawArgv, argvMarker)
+	joined := strings.TrimSpace(strings.TrimRight(rawArgv, "\r\n"))
+	if len(argv) > 0 {
+		joined = strings.Join(argv, " ")
+	}
+	return Event{
+		Kind:       EventKindProcessExec,
+		Executable: executable,
+		Argv:       argv,
+		Command:    formatExecCommand(executable, joined),
+		Timestamp:  timestamp,
+	}
+}
+
+func parseBpftraceExecEvent(rest string, argvMarker string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (Event, bool, error) {
 	parts := strings.SplitN(rest, "\t", 3)
 	if len(parts) < 2 {
 		return Event{}, false, fmt.Errorf("parse bpftrace exec event %q: expected timestamp and command", rest)
@@ -742,20 +1115,19 @@ func parseBpftraceExecEvent(rest string, hasReadyTS bool, readyWall time.Time, r
 	}
 
 	var executable string
-	var argv string
+	var rawArgv string
 	if len(parts) == 3 {
 		executable = strings.TrimSpace(parts[1])
-		argv = strings.TrimSpace(parts[2])
+		rawArgv = parts[2]
 	} else {
-		argv = strings.TrimSpace(parts[1])
+		rawArgv = parts[1]
 	}
 
-	return Event{
-		Kind:       EventKindProcessExec,
-		Executable: executable,
-		Command:    formatExecCommand(executable, argv),
-		Timestamp:  timestamp,
-	}, true, nil
+	effectiveMarker := argvMarker
+	if effectiveMarker != "" && !strings.Contains(rawArgv, effectiveMarker) {
+		effectiveMarker = ""
+	}
+	return buildExecEvent(executable, rawArgv, effectiveMarker, timestamp), true, nil
 }
 
 func parseBpftraceNetEvent(rest string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (Event, bool, error) {
@@ -798,7 +1170,7 @@ func parseBpftraceNetEvent(rest string, hasReadyTS bool, readyWall time.Time, re
 }
 
 func parseBpftraceFileEvent(rest string, workdir string, fieldMarker string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (Event, bool, error) {
-	// Format: <nsecs>\t<flags>\t<comm>\t<fieldMarker>\t<path>
+	// Format: <nsecs>\t<flags>\t[<dirHint>\t]<comm>\t<fieldMarker>\t<path>
 	parts := strings.SplitN(rest, "\t", 3)
 	if len(parts) < 3 {
 		return Event{}, false, fmt.Errorf("parse bpftrace file event %q: expected timestamp, flags, and payload", rest)
@@ -814,18 +1186,29 @@ func parseBpftraceFileEvent(rest string, workdir string, fieldMarker string, has
 		return Event{}, false, fmt.Errorf("parse bpftrace file flags %q: %w", parts[1], err)
 	}
 
+	dirHint := FileDirHintNone
+	payload := parts[2]
+	if hintPart, afterHint, ok := strings.Cut(payload, "\t"); ok {
+		if hintVal, parseErr := strconv.ParseUint(strings.TrimSpace(hintPart), 10, 64); parseErr == nil {
+			if fieldMarker == "" || strings.Contains(afterHint, "\t"+fieldMarker+"\t") {
+				dirHint = FileDirHint(hintVal)
+				payload = afterHint
+			}
+		}
+	}
+
 	var rawComm string
 	var rawPath string
 	if fieldMarker != "" {
 		sep := "\t" + fieldMarker + "\t"
-		commPart, pathPart, ok := strings.Cut(parts[2], sep)
+		commPart, pathPart, ok := strings.Cut(payload, sep)
 		if !ok {
 			return Event{}, false, fmt.Errorf("parse bpftrace file event %q: missing field separator", rest)
 		}
 		rawComm = commPart
 		rawPath = pathPart
 	} else {
-		commPart, pathPart, ok := strings.Cut(parts[2], "\t")
+		commPart, pathPart, ok := strings.Cut(payload, "\t")
 		if !ok {
 			return Event{}, false, fmt.Errorf("parse bpftrace file event %q: missing path field", rest)
 		}
@@ -833,7 +1216,8 @@ func parseBpftraceFileEvent(rest string, workdir string, fieldMarker string, has
 		rawPath = pathPart
 	}
 
-	cleanPath, access, scope, keep := ClassifyFileAccess(rawPath, flags, workdir)
+	resolvedPath := ResolveFileDirHint(rawPath, dirHint)
+	cleanPath, access, scope, keep := ClassifyFileAccess(resolvedPath, flags, workdir)
 	if !keep {
 		return Event{}, false, nil
 	}
@@ -895,7 +1279,17 @@ func isStandardExecDir(dir string) bool {
 	}
 }
 
-func detectProbeConfig() probeConfig {
+var (
+	probeCapsMu    sync.Mutex
+	probeCapsCache = map[string]cachedBpftraceCaps{}
+)
+
+type cachedBpftraceCaps struct {
+	hasTaskFSPwd             bool
+	securityFileOpenPathExpr string
+}
+
+func detectProbeConfig(binary string) probeConfig {
 	cfg := probeConfig{
 		execMode: execProbeTracepoint,
 		fileMode: fileProbeTracepoint,
@@ -938,7 +1332,106 @@ func detectProbeConfig() probeConfig {
 		cfg.hasOpenat2Kprobe = kernelHasSymbols("__arm64_sys_openat2")
 	}
 
+	if strings.TrimSpace(binary) != "" {
+		caps := detectBpftraceCapabilities(binary, cfg.fileMode == fileProbeFilpOpen, kernelHasSymbols("security_file_open"))
+		cfg.hasTaskFSPwd = caps.hasTaskFSPwd
+		cfg.securityFileOpenPathExpr = caps.securityFileOpenPathExpr
+	}
+
 	return cfg
+}
+
+func detectBpftraceCapabilities(binary string, checkTaskFSPwd bool, hasSecurityFileOpenSym bool) cachedBpftraceCaps {
+	probeCapsMu.Lock()
+	if cached, ok := probeCapsCache[binary]; ok {
+		probeCapsMu.Unlock()
+		return cached
+	}
+	probeCapsMu.Unlock()
+
+	var caps cachedBpftraceCaps
+	if checkTaskFSPwd {
+		probeBody := buildFileAccessProbes("/sys/fs/cgroup", "/workspace", "LIMIER_CHECK", "LIMIER_FIELD", probeConfig{
+			fileMode:     fileProbeFilpOpen,
+			hasTaskFSPwd: true,
+		})
+		checkScript := strings.Replace(probeBody, `/cgroup == cgroupid("/sys/fs/cgroup")/`, `/0/`, 1) + "\ninterval:ms:1 { exit(); }\n"
+		caps.hasTaskFSPwd = verifyBpftraceScript(binary, checkScript)
+	}
+
+	if hasSecurityFileOpenSym && bpftraceSupportsKfuncDpath(binary) {
+		for _, candidate := range []string{"path(args.file->f_path)", "path(&args.file->f_path)"} {
+			probeBody := buildSecurityFileOpenProbe("/sys/fs/cgroup", "LIMIER_CHECK", "LIMIER_FIELD", candidate)
+			// Replace cgroup predicate with /0/ so the exact generated probe is compiled
+			// and verified by the kernel without emitting events.
+			checkScript := strings.Replace(probeBody, `/cgroup == cgroupid("/sys/fs/cgroup")/`, `/0/`, 1) + "\ninterval:ms:1 { exit(); }\n"
+			if verifyBpftraceScript(binary, checkScript) {
+				caps.securityFileOpenPathExpr = candidate
+				break
+			}
+		}
+	}
+
+	probeCapsMu.Lock()
+	probeCapsCache[binary] = caps
+	probeCapsMu.Unlock()
+	return caps
+}
+
+func bpftraceSupportsKfuncDpath(binary string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), bpftraceProbeCheckTimeout)
+	defer cancel()
+
+	out, err := exec.CommandContext(ctx, binary, "--info").CombinedOutput()
+	if err != nil {
+		return false
+	}
+	return parseBpftraceInfoKfuncDpath(string(out))
+}
+
+func parseBpftraceInfoKfuncDpath(infoOutput string) bool {
+	hasKfunc := false
+	hasDpath := false
+	for _, rawLine := range strings.Split(infoOutput, "\n") {
+		line := strings.ToLower(strings.TrimSpace(rawLine))
+		key, val, ok := strings.Cut(line, ":")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		val = strings.TrimSpace(val)
+		switch key {
+		case "kfunc":
+			hasKfunc = val == "yes"
+		case "dpath":
+			hasDpath = val == "yes"
+		}
+	}
+	return hasKfunc && hasDpath
+}
+
+func verifyBpftraceScript(binary string, script string) bool {
+	scriptFile, err := os.CreateTemp("", "limier-bpftrace-check-*.bt")
+	if err != nil {
+		return false
+	}
+	scriptPath := scriptFile.Name()
+	defer os.Remove(scriptPath)
+
+	if _, err := scriptFile.WriteString(script); err != nil {
+		_ = scriptFile.Close()
+		return false
+	}
+	if err := scriptFile.Close(); err != nil {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), bpftraceProbeCheckTimeout)
+	defer cancel()
+
+	cmd := exec.CommandContext(ctx, binary, "-q", scriptPath)
+	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+bpftracePortableMaxStringSize)
+	return cmd.Run() == nil
 }
 
 func kernelHasSymbols(symbols ...string) bool {
@@ -994,8 +1487,8 @@ func readerHasKernelSymbols(r io.Reader, fieldIndex int, symbols []string) bool 
 	return false
 }
 
-func buildBpftraceScript(cgroupPath string, workdir string, readyMarker string, eventMarker string, fieldMarker string, endMarker string, probes probeConfig) string {
-	execProbes := buildExecProbes(cgroupPath, eventMarker, probes.execMode)
+func buildBpftraceScript(cgroupPath string, workdir string, readyMarker string, eventMarker string, fieldMarker string, argvMarker string, endMarker string, probes probeConfig) string {
+	execProbes := buildExecProbes(cgroupPath, eventMarker, argvMarker, probes.execMode)
 	netProbes := buildNetworkProbes(cgroupPath, eventMarker, probes)
 	fileProbes := buildFileAccessProbes(cgroupPath, workdir, eventMarker, fieldMarker, probes)
 
@@ -1020,7 +1513,7 @@ END
 `, execProbes, netProbes, fileProbes, readyMarker, endMarker)
 }
 
-func buildExecProbes(cgroupPath string, eventMarker string, probeMode execProbeMode) string {
+func buildExecProbes(cgroupPath string, eventMarker string, argvMarker string, probeMode execProbeMode) string {
 	switch probeMode {
 	case execProbeKprobeAMD64:
 		// Prefer syscall-wrapper kprobes over syscalls:sys_enter_execve* tracepoints:
@@ -1030,41 +1523,74 @@ func buildExecProbes(cgroupPath string, eventMarker string, probeMode execProbeM
 /cgroup == cgroupid(%q)/
 {
   $regs = (struct pt_regs *)arg0;
-  printf("%s\texec\t%%llu\t%%s\t", nsecs, str(uptr($regs->di)));
-  join(uptr($regs->si), " ");
+  printf("%s\texec_enter\t%%llu\t%%llu\t%%llu\t%%s\t", nsecs, pid, tid, str(uptr($regs->di)));
+  join(uptr($regs->si), %q);
 }
 
 kprobe:__x64_sys_execveat
 /cgroup == cgroupid(%q)/
 {
   $regs = (struct pt_regs *)arg0;
-  printf("%s\texec\t%%llu\t%%s\t", nsecs, str(uptr($regs->si)));
-  join(uptr($regs->dx), " ");
-}`, cgroupPath, eventMarker, cgroupPath, eventMarker)
+  printf("%s\texec_enter\t%%llu\t%%llu\t%%llu\t%%s\t", nsecs, pid, tid, str(uptr($regs->si)));
+  join(uptr($regs->dx), %q);
+}
+
+kretprobe:__x64_sys_execve,
+kretprobe:__x64_sys_execveat
+/cgroup == cgroupid(%q)/
+{
+  if (retval == 0) {
+    printf("%s\texec_ok\t%%llu\t%%llu\t%%llu\n", nsecs, pid, tid);
+  } else {
+    printf("%s\texec_fail\t%%llu\t%%llu\t%%llu\n", nsecs, pid, tid);
+  }
+}`, cgroupPath, eventMarker, argvMarker, cgroupPath, eventMarker, argvMarker, cgroupPath, eventMarker, eventMarker)
 	case execProbeKprobeARM64:
 		return fmt.Sprintf(`kprobe:__arm64_sys_execve
 /cgroup == cgroupid(%q)/
 {
   $regs = (struct pt_regs *)arg0;
-  printf("%s\texec\t%%llu\t%%s\t", nsecs, str(uptr($regs->regs[0])));
-  join(uptr($regs->regs[1]), " ");
+  printf("%s\texec_enter\t%%llu\t%%llu\t%%llu\t%%s\t", nsecs, pid, tid, str(uptr($regs->regs[0])));
+  join(uptr($regs->regs[1]), %q);
 }
 
 kprobe:__arm64_sys_execveat
 /cgroup == cgroupid(%q)/
 {
   $regs = (struct pt_regs *)arg0;
-  printf("%s\texec\t%%llu\t%%s\t", nsecs, str(uptr($regs->regs[1])));
-  join(uptr($regs->regs[2]), " ");
-}`, cgroupPath, eventMarker, cgroupPath, eventMarker)
+  printf("%s\texec_enter\t%%llu\t%%llu\t%%llu\t%%s\t", nsecs, pid, tid, str(uptr($regs->regs[1])));
+  join(uptr($regs->regs[2]), %q);
+}
+
+kretprobe:__arm64_sys_execve,
+kretprobe:__arm64_sys_execveat
+/cgroup == cgroupid(%q)/
+{
+  if (retval == 0) {
+    printf("%s\texec_ok\t%%llu\t%%llu\t%%llu\n", nsecs, pid, tid);
+  } else {
+    printf("%s\texec_fail\t%%llu\t%%llu\t%%llu\n", nsecs, pid, tid);
+  }
+}`, cgroupPath, eventMarker, argvMarker, cgroupPath, eventMarker, argvMarker, cgroupPath, eventMarker, eventMarker)
 	default:
 		return fmt.Sprintf(`tracepoint:syscalls:sys_enter_execve,
 tracepoint:syscalls:sys_enter_execveat
 /cgroup == cgroupid(%q)/
 {
-  printf("%s\texec\t%%llu\t%%s\t", nsecs, str(args.filename));
-  join(args.argv, " ");
-}`, cgroupPath, eventMarker)
+  printf("%s\texec_enter\t%%llu\t%%llu\t%%llu\t%%s\t", nsecs, pid, tid, str(args.filename));
+  join(args.argv, %q);
+}
+
+tracepoint:syscalls:sys_exit_execve,
+tracepoint:syscalls:sys_exit_execveat
+/cgroup == cgroupid(%q)/
+{
+  if (args.ret == 0) {
+    printf("%s\texec_ok\t%%llu\t%%llu\t%%llu\n", nsecs, pid, tid);
+  } else {
+    printf("%s\texec_fail\t%%llu\t%%llu\t%%llu\n", nsecs, pid, tid);
+  }
+}`, cgroupPath, eventMarker, argvMarker, cgroupPath, eventMarker, eventMarker)
 	}
 }
 
@@ -1229,17 +1755,104 @@ func buildNetworkProbes(cgroupPath string, eventMarker string, probes probeConfi
 
 func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string, fieldMarker string, probes probeConfig) string {
 	normWorkdir := NormalizeWorkdir(workdir)
+	spec := defaultBPFFileFilterSpec()
 
-	buildBody := func(ptrFn string) string {
+	buildBody := func(ptrFn string, withDirHints bool) string {
 		match := func(prefix string) string {
 			return bpfPrefixMatch("$addr", ptrFn, prefix)
 		}
 
-		workdirSkip := ""
-		workdirTraversal := ""
+		// Group write-skip prefixes by their 4-byte prefix word for compact BPF checks.
+		writeBuckets := groupPrefixesByWord(spec.WriteSkipPrefixes)
+		var writeSkipLines []string
 		if normWorkdir != "/" {
-			workdirSkip = fmt.Sprintf("if (%s && !(%s)) { $skip = 1; }\n        else ", match(normWorkdir+"/"), match(normWorkdir+"/.."))
-			workdirTraversal = fmt.Sprintf("\n      if ($emit == 0 && %s) {\n        $emit = 1;\n      }", match(normWorkdir+"/.."))
+			writeSkipLines = append(writeSkipLines, fmt.Sprintf("        if (%s && !(%s)) { $skip = 1; }", match(normWorkdir+"/"), match(normWorkdir+"/..")))
+		}
+		for _, bucket := range writeBuckets {
+			var checks []string
+			for _, prefix := range bucket.prefixes {
+				checks = append(checks, match(prefix))
+			}
+			writeSkipLines = append(writeSkipLines, fmt.Sprintf("        if ($skip == 0 && $w0 == 0x%x && (%s)) { $skip = 1; }", bucket.word, strings.Join(checks, " || ")))
+		}
+
+		// Group absolute read prefixes by 4-byte prefix word.
+		readBuckets := groupPrefixesByWord(spec.AbsoluteReadPrefixes)
+		var rootReadSkipChecks []string
+		for _, skipPrefix := range spec.RootReadSkipPrefixes {
+			rootReadSkipChecks = append(rootReadSkipChecks, "!("+match(skipPrefix)+")")
+		}
+		var readLines []string
+		for _, bucket := range readBuckets {
+			if bucket.word == leUint32("/roo") {
+				cond := match("/root/")
+				if len(rootReadSkipChecks) > 0 {
+					cond = cond + " && " + strings.Join(rootReadSkipChecks, " && ")
+				}
+				readLines = append(readLines, fmt.Sprintf("        if ($emit == 0 && $w0 == 0x%x && (%s)) { $emit = 1; }", bucket.word, cond))
+				continue
+			}
+			var checks []string
+			for _, prefix := range bucket.prefixes {
+				checks = append(checks, match(prefix))
+			}
+			if bucket.word == leUint32("/pro") && spec.ProcPIDReadEnabled {
+				checks = append(checks, fmt.Sprintf("(%s && *(uint8 *)%s($addr + 6) >= 0x30 && *(uint8 *)%s($addr + 6) <= 0x39)", match("/proc/"), ptrFn, ptrFn))
+			}
+			readLines = append(readLines, fmt.Sprintf("        if ($emit == 0 && $w0 == 0x%x && (%s)) { $emit = 1; }", bucket.word, strings.Join(checks, " || ")))
+		}
+		if normWorkdir != "/" {
+			readLines = append(readLines, fmt.Sprintf("        if ($emit == 0 && %s) { $emit = 1; }", match(normWorkdir+"/..")))
+		}
+
+		var relDotLines []string
+		for _, prefix := range spec.RelativeDotPrefixes {
+			relDotLines = append(relDotLines, fmt.Sprintf("      if ($emit == 0 && %s) { $emit = 1; }", match(prefix)))
+		}
+
+		dirHintBlock := ""
+		if withDirHints && len(spec.DirHints) > 0 {
+			var hintLines []string
+			for _, rule := range spec.DirHints {
+				switch {
+				case rule.IsRoot:
+					hintLines = append(hintLines, fmt.Sprintf("            if ($dir_hint == 0 && $p0 == $root) { $dir_hint = %d; }", rule.Hint))
+				case rule.D1 != "":
+					hintLines = append(hintLines, fmt.Sprintf("            if ($dir_hint == 0 && $pn0 != 0 && $pn1 != 0 && %s && %s) { $dir_hint = %d; }",
+						bpfExactCStringMatch("$pn0", "kptr", rule.D0),
+						bpfExactCStringMatch("$pn1", "kptr", rule.D1),
+						rule.Hint,
+					))
+				case rule.D1IsRoot:
+					hintLines = append(hintLines, fmt.Sprintf("            if ($dir_hint == 0 && $pn0 != 0 && $p1 == $root && %s) { $dir_hint = %d; }",
+						bpfExactCStringMatch("$pn0", "kptr", rule.D0),
+						rule.Hint,
+					))
+				default:
+					hintLines = append(hintLines, fmt.Sprintf("            if ($dir_hint == 0 && $pn0 != 0 && %s) { $dir_hint = %d; }",
+						bpfExactCStringMatch("$pn0", "kptr", rule.D0),
+						rule.Hint,
+					))
+				}
+			}
+			dirHintBlock = fmt.Sprintf(`      $fs = curtask->fs;
+      if ($fs != 0) {
+        $root = $fs->root.dentry;
+        $p0 = $fs->pwd.dentry;
+        if ($p0 != 0) {
+          $p1 = $p0->d_parent;
+          $pn0 = (uint64)$p0->d_name.name;
+          $pn1 = (uint64)0;
+          if ($p1 != 0) {
+            $pn1 = (uint64)$p1->d_name.name;
+          }
+%s
+        }
+      }
+      if ($dir_hint != 0) {
+        $emit = 1;
+      }
+`, strings.Join(hintLines, "\n"))
 		}
 
 		// Filter paths using scalar integer prefix loads so the probe never allocates
@@ -1248,86 +1861,44 @@ func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string
 		return fmt.Sprintf(`  if ($addr != 0) {
     $b0 = *(uint8 *)%s($addr);
     $emit = 0;
+    $dir_hint = (uint64)0;
     if ($b0 == 0x2f) {
       $w0 = *(uint32 *)%s($addr);
       if (($flags & %d) != 0) {
         $skip = 0;
-        %sif (%s) { $skip = 1; }
-        else if (%s) { $skip = 1; }
-        else if (%s) { $skip = 1; }
-        else if ($w0 == 0x%x && (%s || %s || (%s && !(%s)))) { $skip = 1; }
-        else if ($w0 == 0x%x && %s && !(%s)) { $skip = 1; }
+%s
         if ($skip == 0) {
           $emit = 1;
         }
       }
       if ($emit == 0) {
-        if ($w0 == 0x%x) {
-          if (%s || %s || %s || %s || %s || %s) {
-            $emit = 1;
-          }
-        } else if ($w0 == 0x%x) {
-          if (%s && !(%s) && !(%s) && (!(%s) || %s)) {
-            $emit = 1;
-          }
-        } else if ($w0 == 0x%x) {
-          if (%s) {
-            $emit = 1;
-          }
-        } else if ($w0 == 0x%x) {
-          if (%s) {
-            $emit = 1;
-          }
-        } else if ($w0 == 0x%x) {
-          if (%s || %s) {
-            $emit = 1;
-          }
-        } else if ($w0 == 0x%x) {
-          if (%s || %s) {
-            $emit = 1;
-          }
-        } else if ($w0 == 0x%x) {
-          if (%s) {
-            $emit = 1;
-          }
-        }
-      }%s
-    } else if ($b0 == 0x2e) {
-      if (%s || %s || %s || %s || %s || %s || %s || %s || %s || %s || %s || %s || %s) {
-        $emit = 1;
+%s
       }
-    }
+    } else {
+      if ($b0 == 0x2e) {
+%s
+      }
+%s    }
     if ($emit == 1) {
-      printf("%s\tfile\t%%llu\t%%llu\t%%s\t%s\t%%s\n", nsecs, $flags, comm, str(%s($addr)));
+      printf("%s\tfile\t%%llu\t%%llu\t%%llu\t%%s\t%s\t%%s\n", nsecs, $flags, $dir_hint, comm, str(%s($addr)));
     }
   }`,
 			ptrFn, ptrFn, LinuxOpenWriteFlags,
-			workdirSkip,
-			match("/dev/"),
-			match("/tmp/"),
-			match("/var/tmp/"),
-			leUint32("/roo"), match("/root/.npm/"), match("/root/.cache/"), match("/root/.cargo/"), match("/root/.cargo/credentials"),
-			leUint32("/usr"), match("/usr/local/cargo/"), match("/usr/local/cargo/credentials"),
-			leUint32("/etc"), match("/etc/shadow"), match("/etc/gshadow"), match("/etc/passwd"), match("/etc/sudoers"), match("/etc/ssh"), match("/etc/cron"),
-			leUint32("/roo"), match("/root/"), match("/root/.npm/"), match("/root/.cache/"), match("/root/.cargo/"), match("/root/.cargo/credentials"),
-			leUint32("/hom"), match("/home/"),
-			leUint32("/run"), match("/run/secrets"),
-			leUint32("/var"), match("/var/run/secrets"), match("/var/spool/cron"),
-			leUint32("/pro"), match("/proc/self/environ"), match("/proc/1/environ"),
-			leUint32("/usr"), match("/usr/local/cargo/credentials"),
-			workdirTraversal,
-			match(".."), match(".ssh"), match(".aws"), match(".azure"), match(".kube"), match(".gnupg"), match(".docker"),
-			match(".config/gcloud"), match(".cargo/credentials"), match(".npmrc"), match(".pypirc"), match(".netrc"), match(".git-credentials"),
+			strings.Join(writeSkipLines, "\n"),
+			strings.Join(readLines, "\n"),
+			strings.Join(relDotLines, "\n"),
+			dirHintBlock,
 			eventMarker, fieldMarker, ptrFn,
 		)
 	}
 
+	var sections []string
 	switch probes.fileMode {
 	case fileProbeFilpOpen:
 		// Hook do_filp_open so open, openat, openat2, and creat all flow through one
 		// kernel-memory probe that is architecture-independent and immune to the Linux 7.0
 		// syscall-enter tracepoint CPU 0 restriction.
-		return fmt.Sprintf(`kprobe:do_filp_open
+		sections = append(sections, fmt.Sprintf(`kprobe:do_filp_open
 /cgroup == cgroupid(%q)/
 {
   if (arg1 != 0 && arg2 != 0) {
@@ -1337,19 +1908,17 @@ func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string
     $flags = (uint64)(uint32)$op->open_flag;
 %s
   }
-}`, cgroupPath, buildBody("kptr"))
+}`, cgroupPath, buildBody("kptr", probes.hasTaskFSPwd)))
 	case fileProbeKprobeAMD64:
-		body := buildBody("uptr")
-		sections := []string{
-			fmt.Sprintf(`kprobe:__x64_sys_openat
+		body := buildBody("uptr", false)
+		sections = append(sections, fmt.Sprintf(`kprobe:__x64_sys_openat
 /cgroup == cgroupid(%q)/
 {
   $regs = (struct pt_regs *)arg0;
   $addr = (uint64)$regs->si;
   $flags = (uint64)(uint32)$regs->dx;
 %s
-}`, cgroupPath, body),
-		}
+}`, cgroupPath, body))
 		if probes.hasOpenKprobe {
 			sections = append(sections, fmt.Sprintf(`kprobe:__x64_sys_open
 /cgroup == cgroupid(%q)/
@@ -1374,19 +1943,16 @@ func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string
 %s
 }`, cgroupPath, body))
 		}
-		return strings.Join(sections, "\n\n")
 	case fileProbeKprobeARM64:
-		body := buildBody("uptr")
-		sections := []string{
-			fmt.Sprintf(`kprobe:__arm64_sys_openat
+		body := buildBody("uptr", false)
+		sections = append(sections, fmt.Sprintf(`kprobe:__arm64_sys_openat
 /cgroup == cgroupid(%q)/
 {
   $regs = (struct pt_regs *)arg0;
   $addr = (uint64)$regs->regs[1];
   $flags = (uint64)(uint32)$regs->regs[2];
 %s
-}`, cgroupPath, body),
-		}
+}`, cgroupPath, body))
 		if probes.hasOpenat2Kprobe {
 			sections = append(sections, fmt.Sprintf(`kprobe:__arm64_sys_openat2
 /cgroup == cgroupid(%q)/
@@ -1401,16 +1967,146 @@ func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string
 %s
 }`, cgroupPath, body))
 		}
-		return strings.Join(sections, "\n\n")
 	default:
-		return fmt.Sprintf(`tracepoint:syscalls:sys_enter_openat
+		sections = append(sections, fmt.Sprintf(`tracepoint:syscalls:sys_enter_openat
 /cgroup == cgroupid(%q)/
 {
   $addr = (uint64)args.filename;
   $flags = (uint64)(uint32)args.flags;
 %s
-}`, cgroupPath, buildBody("uptr"))
+}`, cgroupPath, buildBody("uptr", false)))
 	}
+
+	if probes.securityFileOpenPathExpr != "" {
+		sections = append(sections, buildSecurityFileOpenProbe(cgroupPath, eventMarker, fieldMarker, probes.securityFileOpenPathExpr))
+	}
+
+	return strings.Join(sections, "\n\n")
+}
+
+func buildSecurityFileOpenProbe(cgroupPath string, eventMarker string, fieldMarker string, pathExpr string) string {
+	spec := defaultBPFFileFilterSpec()
+
+	var baseChecks []string
+	for _, base := range spec.SecurityOpenSensitiveBasenames {
+		baseChecks = append(baseChecks, fmt.Sprintf("        if ($emit == 0 && %s) { $emit = 1; }", bpfExactCStringMatch("$n0", "kptr", base)))
+	}
+
+	var dirChecks []string
+	for _, nameVar := range []string{"$n0", "$n1", "$n2", "$n3", "$n4"} {
+		var perLevel []string
+		for _, seg := range spec.SecurityOpenSensitiveDirSegments {
+			perLevel = append(perLevel, fmt.Sprintf("          if ($emit == 0 && %s) { $emit = 1; }", bpfExactCStringMatch(nameVar, "kptr", seg)))
+		}
+		for _, prefix := range spec.SecurityOpenSensitiveDirPrefixes {
+			perLevel = append(perLevel, fmt.Sprintf("          if ($emit == 0 && %s) { $emit = 1; }", bpfPrefixMatch(nameVar, "kptr", prefix)))
+		}
+		dirChecks = append(dirChecks, fmt.Sprintf("        if ($emit == 0 && %s != 0) {\n%s\n        }", nameVar, strings.Join(perLevel, "\n")))
+	}
+
+	tmpMatch1 := bpfExactCStringMatch("$n1", "kptr", "tmp")
+	tmpMatch2 := bpfExactCStringMatch("$n2", "kptr", "tmp")
+	tmpMatch3 := bpfExactCStringMatch("$n3", "kptr", "tmp")
+	varMatch2 := bpfExactCStringMatch("$n2", "kptr", "var")
+	varMatch3 := bpfExactCStringMatch("$n3", "kptr", "var")
+
+	// Resolve symlinks, relative chdir/openat paths, and mountpoints via bpf_d_path().
+	// path(...) is called once inside printf only for matching opens to stay well within
+	// the 512-byte BPF stack limit on stack-backed bpftrace releases.
+	return fmt.Sprintf(`kfunc:security_file_open
+/cgroup == cgroupid(%q)/
+{
+  $f = args.file;
+  if ($f != 0) {
+    $flags = (uint64)(uint32)$f->f_flags;
+    $emit = 0;
+    $d0 = $f->f_path.dentry;
+    if ($d0 != 0) {
+      $d1 = $d0->d_parent;
+      $d2 = $d1;
+      if ($d1 != 0) { $d2 = $d1->d_parent; }
+      $d3 = $d2;
+      if ($d2 != 0) { $d3 = $d2->d_parent; }
+      $d4 = $d3;
+      if ($d3 != 0) { $d4 = $d3->d_parent; }
+      $n0 = (uint64)$d0->d_name.name;
+      $n1 = (uint64)0;
+      $n2 = (uint64)0;
+      $n3 = (uint64)0;
+      $n4 = (uint64)0;
+      if ($d1 != 0) { $n1 = (uint64)$d1->d_name.name; }
+      if ($d2 != 0) { $n2 = (uint64)$d2->d_name.name; }
+      if ($d3 != 0) { $n3 = (uint64)$d3->d_name.name; }
+      if ($d4 != 0) { $n4 = (uint64)$d4->d_name.name; }
+      if (($flags & %d) != 0) {
+        $skip = 0;
+        $fs = curtask->fs;
+        if ($fs != 0) {
+          $root = $fs->root.dentry;
+          if ($skip == 0 && $n1 != 0 && $d2 == $root && %s) { $skip = 1; }
+          if ($skip == 0 && $n2 != 0 && $d3 == $root && %s) { $skip = 1; }
+          if ($skip == 0 && $n3 != 0 && $d4 == $root && %s) { $skip = 1; }
+          if ($skip == 0 && $n1 != 0 && $n2 != 0 && $d3 == $root && %s && %s) { $skip = 1; }
+          if ($skip == 0 && $n2 != 0 && $n3 != 0 && $d4 == $root && %s && %s) { $skip = 1; }
+        }
+        if ($skip == 0) {
+          $emit = 1;
+        }
+      }
+      if ($emit == 0 && $n0 != 0) {
+%s
+      }
+%s
+    }
+    if ($emit == 1) {
+      printf("%s\tfile\t%%llu\t%%llu\t0\t%%s\t%s\t%%s\n", nsecs, $flags, comm, %s);
+    }
+  }
+}`,
+		cgroupPath, LinuxOpenWriteFlags,
+		tmpMatch1, tmpMatch2, tmpMatch3,
+		tmpMatch1, varMatch2, tmpMatch2, varMatch3,
+		strings.Join(baseChecks, "\n"),
+		strings.Join(dirChecks, "\n"),
+		eventMarker, fieldMarker, pathExpr,
+	)
+}
+
+type prefixWordBucket struct {
+	key      string
+	word     uint32
+	prefixes []string
+}
+
+func groupPrefixesByWord(prefixes []string) []prefixWordBucket {
+	byKey := map[string]*prefixWordBucket{}
+	var keys []string
+	for _, prefix := range prefixes {
+		if len(prefix) < 4 {
+			continue
+		}
+		key := prefix[:4]
+		bucket, ok := byKey[key]
+		if !ok {
+			bucket = &prefixWordBucket{
+				key:  key,
+				word: leUint32(key),
+			}
+			byKey[key] = bucket
+			keys = append(keys, key)
+		}
+		bucket.prefixes = append(bucket.prefixes, prefix)
+	}
+	sort.Strings(keys)
+	out := make([]prefixWordBucket, 0, len(keys))
+	for _, key := range keys {
+		out = append(out, *byKey[key])
+	}
+	return out
+}
+
+func bpfExactCStringMatch(addrExpr string, ptrFn string, value string) string {
+	return bpfPrefixMatch(addrExpr, ptrFn, value+"\x00")
 }
 
 func leUint32(s string) uint32 {
