@@ -82,6 +82,7 @@ type probeConfig struct {
 	hasTaskFSPwd             bool
 	secOpenMode              secOpenProbeMode
 	securityFileOpenPathExpr string
+	maxStrLen                string
 }
 
 func (p probeConfig) effectiveSecOpenMode() secOpenProbeMode {
@@ -94,14 +95,21 @@ func (p probeConfig) effectiveSecOpenMode() secOpenProbeMode {
 	return secOpenNone
 }
 
+func (p probeConfig) effectiveMaxStrLen() string {
+	if strings.TrimSpace(p.maxStrLen) != "" {
+		return p.maxStrLen
+	}
+	return bpftracePortableMaxStringSize
+}
+
 func (p probeConfig) summary() string {
 	secOpen := string(p.effectiveSecOpenMode())
 	if secOpen == "" {
 		secOpen = "none"
 	}
 	return fmt.Sprintf(
-		"exec=%s tcp4=%t tcp6=%t dgramconn=%t udpconn4=%t udpconn6=%t udpsend4=%t udpsend6=%t file=%s open=%t openat2=%t taskpwd=%t secopen=%s",
-		p.execMode, p.hasTCPv4, p.hasTCPv6, p.hasInetDgramConn, p.hasUDPConn4, p.hasUDPConn6, p.hasUDPSend4, p.hasUDPSend6, p.fileMode, p.hasOpenKprobe, p.hasOpenat2Kprobe, p.hasTaskFSPwd, secOpen,
+		"exec=%s tcp4=%t tcp6=%t dgramconn=%t udpconn4=%t udpconn6=%t udpsend4=%t udpsend6=%t file=%s open=%t openat2=%t taskpwd=%t secopen=%s strlen=%s",
+		p.execMode, p.hasTCPv4, p.hasTCPv6, p.hasInetDgramConn, p.hasUDPConn4, p.hasUDPConn6, p.hasUDPSend4, p.hasUDPSend6, p.fileMode, p.hasOpenKprobe, p.hasOpenat2Kprobe, p.hasTaskFSPwd, secOpen, p.effectiveMaxStrLen(),
 	)
 }
 
@@ -345,7 +353,7 @@ func startBpftraceSession(ctx context.Context, binary string, cgroupPath string,
 	// Use -B line so each complete printf+join event line flushes immediately over the pipe
 	// without per-byte unbuffered write overhead.
 	cmd := exec.Command(binary, "-q", "-B", "line", scriptPath)
-	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+bpftracePortableMaxStringSize)
+	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+probes.effectiveMaxStrLen())
 	cmd.Stdout = stdoutWriter
 
 	session := &bpftraceSession{
@@ -1565,9 +1573,7 @@ func isStandardExecDir(dir string) bool {
 
 type probeCapsCacheKey struct {
 	binary                 string
-	fileMode               fileProbeMode
-	hasOpenKprobe          bool
-	hasOpenat2Kprobe       bool
+	baseCfg                probeConfig
 	hasSecurityFileOpenSym bool
 }
 
@@ -1580,12 +1586,14 @@ type cachedBpftraceCaps struct {
 	hasTaskFSPwd             bool
 	secOpenMode              secOpenProbeMode
 	securityFileOpenPathExpr string
+	maxStrLen                string
 }
 
 func detectProbeConfig(ctx context.Context, binary string) probeConfig {
 	cfg := probeConfig{
-		execMode: execProbeTracepoint,
-		fileMode: fileProbeTracepoint,
+		execMode:  execProbeTracepoint,
+		fileMode:  fileProbeTracepoint,
+		maxStrLen: bpftracePortableMaxStringSize,
 	}
 
 	if ctx.Err() != nil {
@@ -1630,25 +1638,32 @@ func detectProbeConfig(ctx context.Context, binary string) probeConfig {
 	}
 
 	if strings.TrimSpace(binary) != "" && ctx.Err() == nil {
-		caps := detectBpftraceCapabilities(ctx, binary, cfg.fileMode, cfg.hasOpenKprobe, cfg.hasOpenat2Kprobe, kernelHasSymbols("security_file_open"))
+		caps := detectBpftraceCapabilities(ctx, binary, cfg, kernelHasSymbols("security_file_open"))
 		cfg.hasTaskFSPwd = caps.hasTaskFSPwd
 		cfg.secOpenMode = caps.secOpenMode
 		cfg.securityFileOpenPathExpr = caps.securityFileOpenPathExpr
+		if caps.maxStrLen != "" {
+			cfg.maxStrLen = caps.maxStrLen
+		}
 	}
 
 	return cfg
 }
 
-func detectBpftraceCapabilities(ctx context.Context, binary string, fileMode fileProbeMode, hasOpenKprobe bool, hasOpenat2Kprobe bool, hasSecurityFileOpenSym bool) cachedBpftraceCaps {
+func detectBpftraceCapabilities(ctx context.Context, binary string, baseCfg probeConfig, hasSecurityFileOpenSym bool) cachedBpftraceCaps {
 	if ctx.Err() != nil {
 		return cachedBpftraceCaps{}
 	}
 
+	baseKeyCfg := baseCfg
+	baseKeyCfg.hasTaskFSPwd = false
+	baseKeyCfg.secOpenMode = secOpenNone
+	baseKeyCfg.securityFileOpenPathExpr = ""
+	baseKeyCfg.maxStrLen = ""
+
 	cacheKey := probeCapsCacheKey{
 		binary:                 binary,
-		fileMode:               fileMode,
-		hasOpenKprobe:          hasOpenKprobe,
-		hasOpenat2Kprobe:       hasOpenat2Kprobe,
+		baseCfg:                baseKeyCfg,
 		hasSecurityFileOpenSym: hasSecurityFileOpenSym,
 	}
 
@@ -1659,54 +1674,72 @@ func detectBpftraceCapabilities(ctx context.Context, binary string, fileMode fil
 	}
 	probeCapsMu.Unlock()
 
-	var caps cachedBpftraceCaps
-
+	type secOpenOption struct {
+		mode     secOpenProbeMode
+		pathExpr string
+	}
+	var secOptions []secOpenOption
 	if hasSecurityFileOpenSym && ctx.Err() == nil {
 		if bpftraceSupportsKfuncDpath(ctx, binary) {
-			for _, candidate := range []string{"path(args.file->f_path)", "path(&args.file->f_path)"} {
-				if ctx.Err() != nil {
-					break
-				}
-				probeBody := buildSecurityFileOpenProbe("/sys/fs/cgroup", "LIMIER_CHECK", "LIMIER_FIELD", candidate)
-				// Replace cgroup predicate with /0/ so the exact generated probe is compiled
-				// and verified by the kernel without emitting events.
-				checkScript := strings.ReplaceAll(probeBody, `/cgroup == cgroupid("/sys/fs/cgroup")/`, `/0/`) +
-					"\ninterval:ms:1 { @file_seq[(uint64)curtask] += 1; clear(@file_seq); exit(); }\n"
-				if verifyBpftraceScript(ctx, binary, checkScript) {
-					caps.secOpenMode = secOpenDpath
-					caps.securityFileOpenPathExpr = candidate
-					break
-				}
-			}
+			secOptions = append(secOptions,
+				secOpenOption{mode: secOpenDpath, pathExpr: "path(args.file->f_path)"},
+				secOpenOption{mode: secOpenDpath, pathExpr: "path(&args.file->f_path)"},
+			)
 		}
-
-		if caps.secOpenMode == secOpenNone && ctx.Err() == nil {
-			probeBody := buildSecurityFileOpenDentryHintProbe("/sys/fs/cgroup", "LIMIER_CHECK", "LIMIER_FIELD")
-			checkScript := strings.ReplaceAll(probeBody, `/cgroup == cgroupid("/sys/fs/cgroup")/`, `/0/`) +
-				"\ninterval:ms:1 { @file_seq[(uint64)curtask] += 1; clear(@file_seq); exit(); }\n"
-			if verifyBpftraceScript(ctx, binary, checkScript) {
-				caps.secOpenMode = secOpenDentryHint
-			}
-		}
+		secOptions = append(secOptions, secOpenOption{mode: secOpenDentryHint})
 	}
 
-	if fileMode != fileProbeTracepoint && ctx.Err() == nil {
-		// Verify the exact raw file-open probe(s) for this fileMode with curtask->fs->pwd
-		// (and @file_seq if security_file_open is active) so BPF stack limits are checked live.
-		probeBody := buildFileAccessProbes("/sys/fs/cgroup", "/workspace", "LIMIER_CHECK", "LIMIER_FIELD", probeConfig{
-			fileMode:                 fileMode,
-			hasOpenKprobe:            hasOpenKprobe,
-			hasOpenat2Kprobe:         hasOpenat2Kprobe,
-			hasTaskFSPwd:             true,
-			secOpenMode:              caps.secOpenMode,
-			securityFileOpenPathExpr: caps.securityFileOpenPathExpr,
-		})
-		endAction := "exit();"
-		if caps.secOpenMode != secOpenNone {
-			endAction = "clear(@file_seq); exit();"
+	type probeCandidate struct {
+		hasTaskFSPwd bool
+		sec          secOpenOption
+	}
+	var candidates []probeCandidate
+	canTaskFSPwd := baseKeyCfg.fileMode != fileProbeTracepoint
+	if canTaskFSPwd {
+		for _, sec := range secOptions {
+			candidates = append(candidates, probeCandidate{hasTaskFSPwd: true, sec: sec})
 		}
-		checkScript := strings.ReplaceAll(probeBody, `/cgroup == cgroupid("/sys/fs/cgroup")/`, `/0/`) + "\ninterval:ms:1 { " + endAction + " }\n"
-		caps.hasTaskFSPwd = verifyBpftraceScript(ctx, binary, checkScript)
+	}
+	for _, sec := range secOptions {
+		candidates = append(candidates, probeCandidate{hasTaskFSPwd: false, sec: sec})
+	}
+	if canTaskFSPwd {
+		candidates = append(candidates, probeCandidate{hasTaskFSPwd: true})
+	}
+	candidates = append(candidates, probeCandidate{hasTaskFSPwd: false})
+
+	strLenCandidates := []string{"200", "160", "128", "96"}
+	caps := cachedBpftraceCaps{maxStrLen: bpftracePortableMaxStringSize}
+
+	found := false
+	for _, cand := range candidates {
+		if ctx.Err() != nil {
+			break
+		}
+		probeCfg := baseKeyCfg
+		probeCfg.hasTaskFSPwd = cand.hasTaskFSPwd
+		probeCfg.secOpenMode = cand.sec.mode
+		probeCfg.securityFileOpenPathExpr = cand.sec.pathExpr
+
+		checkScript := buildVerificationScript(probeCfg)
+		for _, strLen := range strLenCandidates {
+			if ctx.Err() != nil {
+				break
+			}
+			if verifyBpftraceScript(ctx, binary, checkScript, strLen) {
+				caps = cachedBpftraceCaps{
+					hasTaskFSPwd:             cand.hasTaskFSPwd,
+					secOpenMode:              cand.sec.mode,
+					securityFileOpenPathExpr: cand.sec.pathExpr,
+					maxStrLen:                strLen,
+				}
+				found = true
+				break
+			}
+		}
+		if found {
+			break
+		}
 	}
 
 	if ctx.Err() == nil {
@@ -1715,6 +1748,16 @@ func detectBpftraceCapabilities(ctx context.Context, binary string, fileMode fil
 		probeCapsMu.Unlock()
 	}
 	return caps
+}
+
+func buildVerificationScript(probes probeConfig) string {
+	script := buildBpftraceScript("/sys/fs/cgroup", "/workspace", "LIMIER_READY_chk", "LIMIER_EVENT_chk", "LIMIER_FIELD_chk", "LIMIER_ARG_chk", "LIMIER_END_chk", probes)
+	// Use runtime /cgroup == 0/ instead of constant /0/ so LLVM cannot dead-code-eliminate
+	// probe bodies before BPF 512-byte stack verification and kernel verifier checks.
+	script = strings.ReplaceAll(script, `/cgroup == cgroupid("/sys/fs/cgroup")/`, `/cgroup == 0/`)
+	readyBlock := "interval:ms:50\n/@limier_ready == 0/\n{\n  @limier_ready = 1;\n  printf(\"LIMIER_READY_chk\\t%llu\\n\", nsecs);\n}"
+	exitBlock := "interval:ms:1\n{\n  @limier_ready = 1;\n  exit();\n}"
+	return strings.Replace(script, readyBlock, exitBlock, 1)
 }
 
 func bpftraceSupportsKfuncDpath(ctx context.Context, binary string) bool {
@@ -1752,7 +1795,7 @@ func parseBpftraceInfoKfuncDpath(infoOutput string) bool {
 	return hasKfunc && hasDpath
 }
 
-func verifyBpftraceScript(ctx context.Context, binary string, script string) bool {
+func verifyBpftraceScript(ctx context.Context, binary string, script string, maxStrLen string) bool {
 	if ctx.Err() != nil {
 		return false
 	}
@@ -1775,8 +1818,11 @@ func verifyBpftraceScript(ctx context.Context, binary string, script string) boo
 	checkCtx, cancel := context.WithTimeout(ctx, bpftraceProbeCheckTimeout)
 	defer cancel()
 
+	if strings.TrimSpace(maxStrLen) == "" {
+		maxStrLen = bpftracePortableMaxStringSize
+	}
 	cmd := exec.CommandContext(checkCtx, binary, "-q", scriptPath)
-	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+bpftracePortableMaxStringSize)
+	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+maxStrLen)
 	return cmd.Run() == nil
 }
 
@@ -2137,7 +2183,7 @@ func buildNetworkProbes(cgroupPath string, eventMarker string, probes probeConfi
 	return strings.Join(sections, "\n\n")
 }
 
-func buildDirHintChain(rules []fileDirHintRule, d0Var, d1Var, d2Var, d3Var, n0Var, n1Var, n2Var, rootVar string, indent string, trackSensitive bool) string {
+func buildDirHintChain(rules []fileDirHintRule, d0Var, d1Var, d2Var, d3Var, n0Var, n1Var, n2Var, rootVar string, indent string, emitOnSensitive bool) string {
 	var b strings.Builder
 	for i, rule := range rules {
 		var cond string
@@ -2171,8 +2217,8 @@ func buildDirHintChain(rules []fileDirHintRule, d0Var, d1Var, d2Var, d3Var, n0Va
 			fmt.Fprintf(&b, "%s} else if (%s) {\n", indent, cond)
 		}
 		fmt.Fprintf(&b, "%s  $dir_hint = %d;\n", indent, rule.Hint)
-		if trackSensitive && rule.SensitiveRead {
-			fmt.Fprintf(&b, "%s  $dir_sensitive = 1;\n", indent)
+		if emitOnSensitive && rule.SensitiveRead {
+			fmt.Fprintf(&b, "%s  $emit = 1;\n", indent)
 		}
 	}
 	if len(rules) > 0 {
@@ -2210,17 +2256,18 @@ func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string
 		}
 
 		// Group write-skip prefixes by their 4-byte prefix word for compact BPF checks.
+		// Reuse $emit (1 -> 0 on skip) instead of allocating a separate $skip variable.
 		writeBuckets := groupPrefixesByWord(spec.WriteSkipPrefixes)
 		var writeSkipLines []string
 		if normWorkdir != "/" {
-			writeSkipLines = append(writeSkipLines, fmt.Sprintf("        if (%s && !(%s)) { $skip = 1; }", match(normWorkdir+"/"), match(normWorkdir+"/..")))
+			writeSkipLines = append(writeSkipLines, fmt.Sprintf("        if (%s && !(%s)) { $emit = 0; }", match(normWorkdir+"/"), match(normWorkdir+"/..")))
 		}
 		for _, bucket := range writeBuckets {
 			var checks []string
 			for _, prefix := range bucket.prefixes {
 				checks = append(checks, match(prefix))
 			}
-			writeSkipLines = append(writeSkipLines, fmt.Sprintf("        if ($skip == 0 && $w0 == 0x%x && (%s)) { $skip = 1; }", bucket.word, strings.Join(checks, " || ")))
+			writeSkipLines = append(writeSkipLines, fmt.Sprintf("        if ($emit == 1 && $w0 == 0x%x && (%s)) { $emit = 0; }", bucket.word, strings.Join(checks, " || ")))
 		}
 
 		// Group absolute read prefixes by 4-byte prefix word.
@@ -2290,12 +2337,12 @@ func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string
 		fileSeqSetup := ""
 		emitStmt := fmt.Sprintf(`      printf("%s\tfile\t%%llu\t%%llu\t%%llu\t%%s\t%s\t%%s\n", nsecs, $flags, $dir_hint, comm, str(%s($addr)));`, eventMarker, fieldMarker, ptrFn)
 		if withFileSeq {
-			fileSeqSetup = "  $task = (uint64)curtask;\n  @file_seq[$task] += 1;\n  $fseq = (uint64)@file_seq[$task];\n"
-			emitStmt = fmt.Sprintf(`      printf("%s\tfile_raw\t%%llu\t%%llu\t%%llu\t%%llu\t%%llu\t%%s\t%s\t%%s\n", nsecs, $task, $fseq, $flags, $dir_hint, comm, str(%s($addr)));`, eventMarker, fieldMarker, ptrFn)
+			fileSeqSetup = "  @file_seq[(uint64)curtask] += 1;\n"
+			emitStmt = fmt.Sprintf(`      printf("%s\tfile_raw\t%%llu\t%%llu\t%%llu\t%%llu\t%%llu\t%%s\t%s\t%%s\n", nsecs, (uint64)curtask, (uint64)@file_seq[(uint64)curtask], $flags, $dir_hint, comm, str(%s($addr)));`, eventMarker, fieldMarker, ptrFn)
 		}
 
 		// Filter paths using scalar integer prefix loads so the probe never allocates
-		// a second 200-byte string on the 512-byte BPF stack; str(...) is called once
+		// a second string buffer on the 512-byte BPF stack; str(...) is called once
 		// inside printf only for matching events.
 		return fmt.Sprintf(`%s  if ($addr != 0) {
     $b0 = *(uint8 *)%s($addr);
@@ -2304,11 +2351,8 @@ func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string
     if ($b0 == 0x2f) {
       $w0 = *(uint32 *)%s($addr);
       if (($flags & %d) != 0) {
-        $skip = 0;
+        $emit = 1;
 %s
-        if ($skip == 0) {
-          $emit = 1;
-        }
       }
       if ($emit == 0) {
 %s
@@ -2506,9 +2550,7 @@ func buildSecurityFileOpenProbe(cgroupPath string, eventMarker string, fieldMark
 %s
     }
     if ($emit == 1) {
-      $task = (uint64)curtask;
-      $fseq = (uint64)@file_seq[$task];
-      printf("%s\tfile_resolved\t%%llu\t%%llu\t%%llu\t%%llu\t0\t%%s\t%s\t%%s\n", nsecs, $task, $fseq, $flags, comm, %s);
+      printf("%s\tfile_resolved\t%%llu\t%%llu\t%%llu\t%%llu\t0\t%%s\t%s\t%%s\n", nsecs, (uint64)curtask, (uint64)@file_seq[(uint64)curtask], $flags, comm, %s);
     }
   }
 }`,
@@ -2529,7 +2571,7 @@ func buildSecurityFileOpenDentryHintProbe(cgroupPath string, eventMarker string,
 
 	// Portable symlink and openat(dirfd)/chdir resolver for kernels or bpftrace
 	// builds where bpf_d_path() is unavailable. Uses only scalar dentry-chain checks
-	// and a single 200-byte str(kptr($n0)) call inside printf.
+	// and a single str(kptr($n0)) call inside printf to stay within the 512-byte BPF stack.
 	return fmt.Sprintf(`kprobe:security_file_open
 /cgroup == cgroupid(%q)/
 {
@@ -2538,7 +2580,6 @@ func buildSecurityFileOpenDentryHintProbe(cgroupPath string, eventMarker string,
     $flags = (uint64)(uint32)$f->f_flags;
     $emit = 0;
     $dir_hint = (uint64)0;
-    $dir_sensitive = 0;
     $d0 = $f->f_path.dentry;
     if ($d0 != 0) {
       $n0 = (uint64)$d0->d_name.name;
@@ -2557,15 +2598,12 @@ func buildSecurityFileOpenDentryHintProbe(cgroupPath string, eventMarker string,
         if ($d2 != 0) { $n2 = (uint64)$d2->d_name.name; }
         if ($d3 != 0) { $n3 = (uint64)$d3->d_name.name; }
 %s
-        if ($dir_hint == 0 && $n0 != 0 && $n1 != 0 && $d2 != 0 && $d2 == $d3 && %s && *(uint8 *)kptr($n1) >= 0x30 && *(uint8 *)kptr($n1) <= 0x39) {
-          $sb = $d0->d_sb;
-          if ($sb != 0 && $sb->s_magic == 0x9fa0) {
-            $dir_hint = %d;
-            $dir_sensitive = 1;
-          }
+        if ($dir_hint == 0 && $n0 != 0 && $n1 != 0 && $d2 != 0 && $d2 == $d3 && %s && *(uint8 *)kptr($n1) >= 0x30 && *(uint8 *)kptr($n1) <= 0x39 && $d0->d_sb != 0 && $d0->d_sb->s_magic == 0x9fa0) {
+          $dir_hint = %d;
+          $emit = 1;
         }
-        if ($dir_hint != 0) {
-          if (($flags & %d) != 0 || $dir_sensitive == 1) {
+        if ($dir_hint != 0 && $emit == 0) {
+          if (($flags & %d) != 0) {
             $emit = 1;
           } else if ($n0 != 0) {
 %s
@@ -2573,9 +2611,7 @@ func buildSecurityFileOpenDentryHintProbe(cgroupPath string, eventMarker string,
         }
       }
       if ($emit == 1 && $n0 != 0) {
-        $task = (uint64)curtask;
-        $fseq = (uint64)@file_seq[$task];
-        printf("%s\tfile_resolved\t%%llu\t%%llu\t%%llu\t%%llu\t%%llu\t%%s\t%s\t%%s\n", nsecs, $task, $fseq, $flags, $dir_hint, comm, str(kptr($n0)));
+        printf("%s\tfile_resolved\t%%llu\t%%llu\t%%llu\t%%llu\t%%llu\t%%s\t%s\t%%s\n", nsecs, (uint64)curtask, (uint64)@file_seq[(uint64)curtask], $flags, $dir_hint, comm, str(kptr($n0)));
       }
     }
   }

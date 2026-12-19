@@ -215,6 +215,31 @@ func TestParseBpftraceInfoKfuncDpath(t *testing.T) {
 	}
 }
 
+func TestBuildVerificationScriptPreventsConstantFolding(t *testing.T) {
+	t.Parallel()
+
+	script := buildVerificationScript(probeConfig{
+		execMode:         execProbeKprobeAMD64,
+		fileMode:         fileProbeKprobeAMD64,
+		hasOpenKprobe:    true,
+		hasOpenat2Kprobe: true,
+		hasTaskFSPwd:     true,
+		secOpenMode:      secOpenDentryHint,
+	})
+	if strings.Contains(script, "/0/") {
+		t.Fatalf("verification script uses constant /0/ which lets LLVM DCE probe bodies:\n%s", script)
+	}
+	if strings.Contains(script, "cgroupid(") {
+		t.Fatalf("verification script still contains cgroupid(...):\n%s", script)
+	}
+	if !strings.Contains(script, "/cgroup == 0/") {
+		t.Fatalf("verification script does not use runtime /cgroup == 0/ guard:\n%s", script)
+	}
+	if !strings.Contains(script, "interval:ms:1") || !strings.Contains(script, "exit();") {
+		t.Fatalf("verification script does not contain 1ms exit interval:\n%s", script)
+	}
+}
+
 func TestDetectBpftraceCapabilitiesRespectsCanceledContext(t *testing.T) {
 	t.Parallel()
 
@@ -222,17 +247,21 @@ func TestDetectBpftraceCapabilitiesRespectsCanceledContext(t *testing.T) {
 	cancel()
 
 	fakeBinary := "/nonexistent/bpftrace-canceled-test"
-	caps := detectBpftraceCapabilities(ctx, fakeBinary, fileProbeKprobeAMD64, true, true, true)
-	if caps.hasTaskFSPwd || caps.secOpenMode != secOpenNone || caps.securityFileOpenPathExpr != "" {
+	baseCfg := probeConfig{
+		execMode:         execProbeKprobeAMD64,
+		fileMode:         fileProbeKprobeAMD64,
+		hasOpenKprobe:    true,
+		hasOpenat2Kprobe: true,
+	}
+	caps := detectBpftraceCapabilities(ctx, fakeBinary, baseCfg, true)
+	if caps.hasTaskFSPwd || caps.secOpenMode != secOpenNone || caps.securityFileOpenPathExpr != "" || caps.maxStrLen != "" {
 		t.Fatalf("detectBpftraceCapabilities(canceled) = %#v, want zero caps", caps)
 	}
 
 	probeCapsMu.Lock()
 	_, cached := probeCapsCache[probeCapsCacheKey{
 		binary:                 fakeBinary,
-		fileMode:               fileProbeKprobeAMD64,
-		hasOpenKprobe:          true,
-		hasOpenat2Kprobe:       true,
+		baseCfg:                baseCfg,
 		hasSecurityFileOpenSym: true,
 	}]
 	probeCapsMu.Unlock()
