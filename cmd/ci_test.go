@@ -437,8 +437,8 @@ func TestRunGitHubCIGroupedAggregationCleanupAndRemovalsPolicy(t *testing.T) {
 		for _, upd := range status.Updates {
 			if upd.Package == "left-pad" {
 				sawInconclusive = true
-				if upd.Status != "rerun" || upd.Message != "transient docker daemon failure" {
-					t.Fatalf("inconclusive update status = %#v, want status=rerun and diagnostic summary message", upd)
+				if upd.Status != "ran" || upd.OperatorRecommendation != "rerun" || upd.Message != "transient docker daemon failure" {
+					t.Fatalf("inconclusive update status = %#v, want status=ran, recommendation=rerun, and diagnostic summary message", upd)
 				}
 			}
 		}
@@ -452,6 +452,59 @@ func TestRunGitHubCIGroupedAggregationCleanupAndRemovalsPolicy(t *testing.T) {
 		buildSummary := string(buildSummaryBytes)
 		if !strings.Contains(buildSummary, "transient docker daemon failure") || !strings.Contains(buildSummary, "Confirm Docker is healthy and rerun.") {
 			t.Fatalf("build-summary.md = %q, want inconclusive diagnostic summary and suggested action", buildSummary)
+		}
+	})
+
+	t.Run("grouped PR records execute error as rerun update and sanitizes Markdown newlines", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"package.json":     `{"dependencies":{"left-pad":"1.0.0","removed-pkg":"1.0.0"}}` + "\n",
+			"requirements.txt": "six==1.16.0\n",
+		}, map[string]string{
+			"package.json":     `{"dependencies":{"left-pad":"1.1.0"}}` + "\n",
+			"requirements.txt": "six==1.17.0\n",
+		})
+
+		outputDir := filepath.Join(t.TempDir(), "limier-exec-err")
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   repo,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			getenv:    emptyCIEnv,
+			runFn: func(_ context.Context, opts runOptions) (report.Report, error) {
+				if opts.packageName == "left-pad" {
+					return report.Report{}, errors.New("load preset failed\n### Spoofed Heading")
+				}
+				return fakeRunReport(opts, verdict.TechnicalNoDiff, verdict.RecommendationGoodToGo, 0), nil
+			},
+		})
+		requireExitCode(t, err, 2)
+
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.OperatorRecommendation != "rerun" || len(status.Updates) != 2 {
+			t.Fatalf("status = %#v, want rerun with 2 updates", status)
+		}
+		var sawExecErr bool
+		for _, upd := range status.Updates {
+			if upd.Package == "left-pad" {
+				sawExecErr = true
+				if upd.Status != "rerun" || !strings.Contains(upd.Message, "load preset failed") {
+					t.Fatalf("execute-error update = %#v, want status=rerun and error message", upd)
+				}
+			}
+		}
+		if !sawExecErr {
+			t.Fatalf("updates = %#v, want left-pad execute error", status.Updates)
+		}
+		summaryBytes, readErr := os.ReadFile(filepath.Join(outputDir, "build-summary.md"))
+		if readErr != nil {
+			t.Fatalf("ReadFile(build-summary.md) error = %v", readErr)
+		}
+		if strings.Contains(string(summaryBytes), "\n### Spoofed Heading") {
+			t.Fatalf("build-summary.md allowed Markdown heading injection:\n%s", string(summaryBytes))
 		}
 	})
 

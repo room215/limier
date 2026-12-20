@@ -397,6 +397,9 @@ func defaultBPFFileFilterSpec() bpfFileFilterSpec {
 	for _, sub := range sensitiveCredentialSubpathPrefixes {
 		addRelDot(sub)
 	}
+	for _, base := range sensitiveCredentialOutsideWorkspaceBasenames {
+		addRelDot(base)
+	}
 	for _, base := range sensitiveCredentialAlwaysBasenames {
 		addRelDot(base)
 	}
@@ -549,7 +552,7 @@ func isSensitiveCredentialPath(cleanPath string, inWorkspace bool) bool {
 		}
 	}
 
-	if strings.HasPrefix(cleanPath, "/") && !inWorkspace {
+	if !inWorkspace {
 		for _, b := range sensitiveCredentialOutsideWorkspaceBasenames {
 			if base == b {
 				return true

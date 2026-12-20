@@ -269,8 +269,8 @@ func TestDetectBpftraceCapabilitiesRespectsCanceledContext(t *testing.T) {
 		t.Fatal("canceled capability detection populated probeCapsCache")
 	}
 
-	// Failed capability verification with an active context must not permanently
-	// cache degraded empty capabilities either (guards against transient timeouts).
+	// Deterministic failure (no timeout) caches the fallback once so repeated sessions
+	// do not re-run all verification probes on an unsupported host.
 	failBinary := "/nonexistent/bpftrace-fail-test"
 	failCaps := detectBpftraceCapabilities(context.Background(), failBinary, baseCfg, true)
 	if failCaps.hasTaskFSPwd || failCaps.secOpenMode != secOpenNone {
@@ -283,8 +283,8 @@ func TestDetectBpftraceCapabilitiesRespectsCanceledContext(t *testing.T) {
 		hasSecurityFileOpenSym: true,
 	}]
 	probeCapsMu.Unlock()
-	if failCached {
-		t.Fatal("failed capability detection permanently cached degraded caps")
+	if !failCached {
+		t.Fatal("deterministic failure should cache fallback caps to avoid repeated probe storms")
 	}
 }
 

@@ -20,6 +20,7 @@ vendor/
 bin/
 dist/
 out/
+.limier-tmp/
 
 # Node
 node_modules/

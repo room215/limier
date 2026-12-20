@@ -394,11 +394,7 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 
 		reportCopy := runReport
 		overallRec = worstRecommendation(overallRec, runReport.OperatorRecommendation)
-		updateStatus := "ran"
 		updateMessage := ""
-		if runReport.Inconclusive() {
-			updateStatus = "rerun"
-		}
 		if runReport.Diagnostic != nil {
 			updateMessage = strings.TrimSpace(runReport.Diagnostic.Summary)
 		}
@@ -409,7 +405,7 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 				Package:                upgrade.Package,
 				CurrentVersion:         upgrade.CurrentVersion,
 				CandidateVersion:       upgrade.CandidateVersion,
-				Status:                 updateStatus,
+				Status:                 "ran",
 				TechnicalVerdict:       string(runReport.TechnicalVerdict),
 				OperatorRecommendation: string(runReport.OperatorRecommendation),
 				Message:                updateMessage,
@@ -1108,14 +1104,19 @@ func renderMultiUpgradeMarkdown(title string, plan dependencyPlan, evaluated []e
 			continue
 		}
 		header := fmt.Sprintf("- **%s `%s` (`%s` -> `%s`)**: `%s`",
-			item.status.Ecosystem, item.status.Package, item.status.CurrentVersion, item.status.CandidateVersion, item.status.OperatorRecommendation)
+			report.SanitizeMarkdownLine(item.status.Ecosystem),
+			report.SanitizeMarkdownLine(item.status.Package),
+			report.SanitizeMarkdownLine(item.status.CurrentVersion),
+			report.SanitizeMarkdownLine(item.status.CandidateVersion),
+			report.SanitizeMarkdownLine(item.status.OperatorRecommendation),
+		)
 		if item.status.Message != "" {
-			header += " — " + sanitizeGitHubOutput(item.status.Message)
+			header += " — " + report.SanitizeMarkdownLine(item.status.Message)
 		}
 		detailLines = append(detailLines, header)
 		if item.report != nil {
 			if item.report.Diagnostic != nil && strings.TrimSpace(item.report.Diagnostic.SuggestedAction) != "" {
-				detailLines = append(detailLines, "  - Suggested action: "+sanitizeGitHubOutput(strings.TrimSpace(item.report.Diagnostic.SuggestedAction)))
+				detailLines = append(detailLines, "  - Suggested action: "+report.SanitizeMarkdownLine(strings.TrimSpace(item.report.Diagnostic.SuggestedAction)))
 			}
 			limit := len(item.report.Findings)
 			if limit > 3 {
@@ -1125,7 +1126,7 @@ func renderMultiUpgradeMarkdown(title string, plan dependencyPlan, evaluated []e
 				detailLines = append(detailLines, "  - "+report.DisplayFinding(f))
 			}
 			if len(item.report.Findings) > limit {
-				detailLines = append(detailLines, fmt.Sprintf("  - %d more finding(s) in `%s`.", len(item.report.Findings)-limit, item.status.ReportPath))
+				detailLines = append(detailLines, fmt.Sprintf("  - %d more finding(s) in `%s`.", len(item.report.Findings)-limit, report.SanitizeMarkdownLine(item.status.ReportPath)))
 			}
 			for _, hit := range item.report.RuleHits {
 				detailLines = append(detailLines, "  "+hit.FormatLine())
@@ -1140,26 +1141,16 @@ func renderMultiUpgradeMarkdown(title string, plan dependencyPlan, evaluated []e
 	if len(plan.Issues) > 0 {
 		lines = append(lines, "", "### Manual Review Items", "")
 		for _, issue := range plan.Issues {
-			lines = append(lines, "- "+issue)
+			lines = append(lines, "- "+report.SanitizeMarkdownLine(issue))
 		}
 	}
 
 	if len(plan.Removals) > 0 {
-		lines = append(lines, "", "### Removed Dependencies", "")
-		for _, r := range plan.Removals {
-			if r.Version != "" {
-				lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`, `%s`)", r.Ecosystem, r.Package, r.Version, r.File))
-			} else {
-				lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`)", r.Ecosystem, r.Package, r.File))
-			}
-		}
+		lines = append(lines, "", strings.TrimRight(formatRemovalsMarkdown(plan.Removals), "\n"))
 	}
 
 	if len(plan.Warnings) > 0 {
-		lines = append(lines, "", "### Warnings", "")
-		for _, w := range plan.Warnings {
-			lines = append(lines, "- "+w)
-		}
+		lines = append(lines, "", strings.TrimRight(formatWarningsMarkdown(plan.Warnings), "\n"))
 	}
 
 	lines = append(lines, "")
@@ -1239,10 +1230,14 @@ func formatRemovalsMarkdown(removals []depdiff.Removal) string {
 	var lines []string
 	lines = append(lines, "### Removed Dependencies", "")
 	for _, r := range removals {
+		eco := report.SanitizeMarkdownLine(r.Ecosystem)
+		pkg := report.SanitizeMarkdownLine(r.Package)
+		file := report.SanitizeMarkdownLine(r.File)
 		if r.Version != "" {
-			lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`, `%s`)", r.Ecosystem, r.Package, r.Version, r.File))
+			ver := report.SanitizeMarkdownLine(r.Version)
+			lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`, `%s`)", eco, pkg, ver, file))
 		} else {
-			lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`)", r.Ecosystem, r.Package, r.File))
+			lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`)", eco, pkg, file))
 		}
 	}
 	lines = append(lines, "")
@@ -1253,7 +1248,7 @@ func formatWarningsMarkdown(warnings []string) string {
 	var lines []string
 	lines = append(lines, "### Warnings", "")
 	for _, w := range warnings {
-		lines = append(lines, "- "+w)
+		lines = append(lines, "- "+report.SanitizeMarkdownLine(w))
 	}
 	lines = append(lines, "")
 	return strings.Join(lines, "\n")
@@ -1310,22 +1305,19 @@ func finishCIStatus(status ciStatus, paths ciPaths, getenv func(string) string, 
 func skippedMarkdown(status ciStatus) string {
 	var lines []string
 	lines = append(lines, "# Limier Build Summary", "")
-	lines = append(lines, fmt.Sprintf("- Status: `%s`", status.Status))
-	lines = append(lines, fmt.Sprintf("- Operator recommendation: `%s`", status.OperatorRecommendation))
+	lines = append(lines, fmt.Sprintf("- Status: `%s`", report.SanitizeMarkdownLine(status.Status)))
+	lines = append(lines, fmt.Sprintf("- Operator recommendation: `%s`", report.SanitizeMarkdownLine(status.OperatorRecommendation)))
 	if strings.TrimSpace(status.Message) != "" {
-		lines = append(lines, fmt.Sprintf("- Why: %s", status.Message))
+		lines = append(lines, fmt.Sprintf("- Why: %s", report.SanitizeMarkdownLine(status.Message)))
 	}
 	if len(status.Issues) > 0 {
 		lines = append(lines, "", "### Manual Review Items", "")
 		for _, issue := range status.Issues {
-			lines = append(lines, "- "+issue)
+			lines = append(lines, "- "+report.SanitizeMarkdownLine(issue))
 		}
 	}
 	if len(status.Warnings) > 0 {
-		lines = append(lines, "", "### Warnings", "")
-		for _, w := range status.Warnings {
-			lines = append(lines, "- "+w)
-		}
+		lines = append(lines, "", strings.TrimRight(formatWarningsMarkdown(status.Warnings), "\n"))
 	}
 	lines = append(lines, "")
 	return strings.Join(lines, "\n")

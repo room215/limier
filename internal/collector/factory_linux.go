@@ -1620,6 +1620,7 @@ func detectBpftraceCapabilities(ctx context.Context, binary string, baseCfg prob
 	caps := cachedBpftraceCaps{maxStrLen: bpftracePortableMaxStringSize}
 
 	found := false
+	hadTimeout := false
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			break
@@ -1634,7 +1635,11 @@ func detectBpftraceCapabilities(ctx context.Context, binary string, baseCfg prob
 			if ctx.Err() != nil {
 				break
 			}
-			if verifyBpftraceScript(ctx, binary, checkScript, strLen) {
+			ok, timedOut := verifyBpftraceScript(ctx, binary, checkScript, strLen)
+			if timedOut {
+				hadTimeout = true
+			}
+			if ok {
 				caps = cachedBpftraceCaps{
 					hasTaskFSPwd:             cand.hasTaskFSPwd,
 					secOpenMode:              cand.sec.mode,
@@ -1650,7 +1655,7 @@ func detectBpftraceCapabilities(ctx context.Context, binary string, baseCfg prob
 		}
 	}
 
-	if ctx.Err() == nil && found {
+	if ctx.Err() == nil && !hadTimeout {
 		probeCapsMu.Lock()
 		probeCapsCache[cacheKey] = caps
 		probeCapsMu.Unlock()
@@ -1703,24 +1708,24 @@ func parseBpftraceInfoKfuncDpath(infoOutput string) bool {
 	return hasKfunc && hasDpath
 }
 
-func verifyBpftraceScript(ctx context.Context, binary string, script string, maxStrLen string) bool {
+func verifyBpftraceScript(ctx context.Context, binary string, script string, maxStrLen string) (bool, bool) {
 	if ctx.Err() != nil {
-		return false
+		return false, false
 	}
 
 	scriptFile, err := os.CreateTemp("", "limier-bpftrace-check-*.bt")
 	if err != nil {
-		return false
+		return false, false
 	}
 	scriptPath := scriptFile.Name()
 	defer os.Remove(scriptPath)
 
 	if _, err := scriptFile.WriteString(script); err != nil {
 		_ = scriptFile.Close()
-		return false
+		return false, false
 	}
 	if err := scriptFile.Close(); err != nil {
-		return false
+		return false, false
 	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, bpftraceProbeCheckTimeout)
@@ -1731,7 +1736,10 @@ func verifyBpftraceScript(ctx context.Context, binary string, script string, max
 	}
 	cmd := exec.CommandContext(checkCtx, binary, "-q", scriptPath)
 	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+maxStrLen)
-	return cmd.Run() == nil
+	if err := cmd.Run(); err != nil {
+		return false, errors.Is(checkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	}
+	return true, false
 }
 
 func kernelHasSymbols(symbols ...string) bool {

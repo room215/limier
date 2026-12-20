@@ -253,25 +253,27 @@ func parsePackageJSONDoc(data []byte) (packageJSONDoc, error) {
 	return packageJSONDoc{raw: raw, deps: deps}, nil
 }
 
+var npmNonRegistryPrefixes = []string{
+	"npm:",
+	"git+",
+	"git:",
+	"github:",
+	"gitlab:",
+	"bitbucket:",
+	"file:",
+	"link:",
+	"http:",
+	"https:",
+	"workspace:",
+	"catalog:",
+	"patch:",
+	"portal:",
+	"exec:",
+}
+
 func isNPMNonRegistrySpec(spec string) bool {
 	lower := strings.ToLower(strings.TrimSpace(spec))
-	for _, prefix := range []string{
-		"npm:",
-		"git+",
-		"git:",
-		"github:",
-		"gitlab:",
-		"bitbucket:",
-		"file:",
-		"link:",
-		"http:",
-		"https:",
-		"workspace:",
-		"catalog:",
-		"patch:",
-		"portal:",
-		"exec:",
-	} {
+	for _, prefix := range npmNonRegistryPrefixes {
 		if strings.HasPrefix(lower, prefix) {
 			return true
 		}
@@ -419,7 +421,7 @@ func parsePackageLockEntries(filePath string, data []byte) ([]lockEntry, []Issue
 				}
 				resolved := strings.TrimSpace(entry.Resolved)
 				if resolved != "" {
-					pkgWorkspaces[name+"|"+path.Clean(resolved)] = struct{}{}
+					pkgWorkspaces[name+"|"+path.Clean(strings.TrimPrefix(resolved, "file:"))] = struct{}{}
 				}
 				entries = append(entries, lockEntry{
 					Package:         name,
@@ -457,6 +459,11 @@ func parsePackageLockEntries(filePath string, data []byte) ([]lockEntry, []Issue
 			entries = append(entries, le)
 			if le.Registry {
 				pkgIdentities[le.Package+"|"+le.Version+"|"+le.Source+"|"+le.Integrity] = struct{}{}
+			}
+			// Non-link file: tarball entries live under node_modules/<pkg> with resolved: "file:...".
+			// Record them so matching legacy v2 "dependencies" entries do not trigger false mismatch issues.
+			if resolvedTrimmed := strings.TrimSpace(entry.Resolved); strings.HasPrefix(strings.ToLower(resolvedTrimmed), "file:") {
+				pkgWorkspaces[pkgName+"|"+path.Clean(resolvedTrimmed[len("file:"):])] = struct{}{}
 			}
 		}
 
@@ -882,22 +889,10 @@ type yarnBlock struct {
 
 func isPnpmNonRegistryImporterSpec(spec string) bool {
 	lower := strings.ToLower(strings.TrimSpace(spec))
-	for _, prefix := range []string{
-		"npm:",
-		"git+",
-		"git:",
-		"github:",
-		"gitlab:",
-		"bitbucket:",
-		"file:",
-		"http:",
-		"https:",
-		"workspace:",
-		"catalog:",
-		"patch:",
-		"portal:",
-		"exec:",
-	} {
+	for _, prefix := range npmNonRegistryPrefixes {
+		if prefix == "link:" {
+			continue
+		}
 		if strings.HasPrefix(lower, prefix) {
 			return true
 		}

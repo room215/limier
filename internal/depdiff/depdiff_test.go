@@ -1525,6 +1525,107 @@ importers:
 		}
 		assertUpgrade(t, res.Upgrades[0], "npm", "left-pad", "1.0.0", "1.1.0")
 	})
+
+	t.Run("npm lockfile v2 unchanged non-link file tarball does not trigger false legacy mismatch", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`{
+  "lockfileVersion": 2,
+  "packages": {
+    "": {"name": "demo"},
+    "node_modules/left-pad": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
+      "integrity": "sha512-1"
+    },
+    "node_modules/vendor-pkg": {
+      "version": "1.0.0",
+      "resolved": "file:vendor/vendor-pkg-1.0.0.tgz",
+      "integrity": "sha512-vendor"
+    }
+  },
+  "dependencies": {
+    "left-pad": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
+      "integrity": "sha512-1"
+    },
+    "vendor-pkg": {
+      "version": "file:vendor/vendor-pkg-1.0.0.tgz",
+      "integrity": "sha512-vendor"
+    }
+  }
+}`)
+		head := []byte(`{
+  "lockfileVersion": 2,
+  "packages": {
+    "": {"name": "demo"},
+    "node_modules/left-pad": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz",
+      "integrity": "sha512-2"
+    },
+    "node_modules/vendor-pkg": {
+      "version": "1.0.0",
+      "resolved": "file:vendor/vendor-pkg-1.0.0.tgz",
+      "integrity": "sha512-vendor"
+    }
+  },
+  "dependencies": {
+    "left-pad": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz",
+      "integrity": "sha512-2"
+    },
+    "vendor-pkg": {
+      "version": "file:vendor/vendor-pkg-1.0.0.tgz",
+      "integrity": "sha512-vendor"
+    }
+  }
+}`)
+		res := extractChanges([]FileChange{{
+			Path:        "package-lock.json",
+			Status:      "M",
+			BaseContent: base,
+			HeadContent: head,
+		}})
+		if len(res.Issues) != 0 {
+			t.Fatalf("issues = %#v, want none for unchanged non-link file tarball", res.Issues)
+		}
+		if len(res.Upgrades) != 1 {
+			t.Fatalf("upgrades = %#v, want 1", res.Upgrades)
+		}
+		assertUpgrade(t, res.Upgrades[0], "npm", "left-pad", "1.0.0", "1.1.0")
+	})
+
+	t.Run("compound semver and PEP 440 bounds reject incompatible agreeing lockfile upgrades", func(t *testing.T) {
+		t.Parallel()
+
+		if semverRangeCompatible(">=1.1.0, <2.0.0", "3.0.0", true) {
+			t.Fatal("semverRangeCompatible(>=1.1.0, <2.0.0, 3.0.0) = true, want false")
+		}
+		if !semverRangeCompatible(">=1.1.0, <2.0.0", "1.5.0", true) {
+			t.Fatal("semverRangeCompatible(>=1.1.0, <2.0.0, 1.5.0) = false, want true")
+		}
+		if semverRangeCompatible(">=1.1.0 <2.0.0", "3.0.0", false) {
+			t.Fatal("semverRangeCompatible(>=1.1.0 <2.0.0, 3.0.0) = true, want false")
+		}
+		if !semverRangeCompatible("^1.0.0 || ^3.0.0", "3.1.0", false) {
+			t.Fatal("semverRangeCompatible(^1.0.0 || ^3.0.0, 3.1.0) = false, want true")
+		}
+		if pipRangeCompatible(">=1.1.0,<2.0.0", "3.0.0") {
+			t.Fatal("pipRangeCompatible(>=1.1.0,<2.0.0, 3.0.0) = true, want false")
+		}
+		if !pipRangeCompatible(">=1.1.0,<2.0.0", "1.5.0") {
+			t.Fatal("pipRangeCompatible(>=1.1.0,<2.0.0, 1.5.0) = false, want true")
+		}
+		if pipRangeCompatible("~=1.4.2", "1.5.0") {
+			t.Fatal("pipRangeCompatible(~=1.4.2, 1.5.0) = true, want false")
+		}
+		if !pipRangeCompatible("~=1.4.2", "1.4.9") {
+			t.Fatal("pipRangeCompatible(~=1.4.2, 1.4.9) = false, want true")
+		}
+	})
 }
 
 func assertUpgrade(t *testing.T, got Upgrade, ecosystem string, pkg string, current string, candidate string) {
