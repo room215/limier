@@ -496,12 +496,13 @@ func canonicalSourceSignature(table map[string]any, keys []string) string {
 	return string(b)
 }
 
-// semverRangeCompatible checks common single-bound npm/Cargo semver range expressions
-// (^x.y.z, ~x.y.z, >=x.y.z, =x.y.z, or Cargo bare x.y.z) against a concrete candidate version.
-// Returns false if the candidate definitely violates the constraint, or true if compatible or complex.
+// semverRangeCompatible checks single and compound npm/Cargo semver range expressions
+// (^, ~, >=, <=, >, <, =, !=, bare, comma/space AND clauses, and || OR clauses)
+// against a concrete candidate version.
+// Returns false if the candidate definitely violates the constraint, or true if compatible or unparseable.
 func semverRangeCompatible(spec string, candidate string, bareIsCaret bool) bool {
 	s := strings.TrimSpace(spec)
-	if s == "" || strings.ContainsAny(s, ",| ") {
+	if s == "" {
 		return true
 	}
 	cand, ok := parseSemver(candidate)
@@ -509,18 +510,76 @@ func semverRangeCompatible(spec string, candidate string, bareIsCaret bool) bool
 		return false
 	}
 
+	orClauses := strings.Split(s, "||")
+	for _, orClause := range orClauses {
+		if semverAndClauseCompatible(orClause, cand, candidate, bareIsCaret) {
+			return true
+		}
+	}
+	return false
+}
+
+func semverAndClauseCompatible(clause string, cand parsedSemver, candidate string, bareIsCaret bool) bool {
+	// Normalize comma separators and whitespace after operators (e.g. ">= 1.0.0, < 2.0.0").
+	normalized := strings.ReplaceAll(strings.TrimSpace(clause), ",", " ")
+	rawTokens := strings.Fields(normalized)
+	if len(rawTokens) == 0 {
+		return true
+	}
+
+	var comparators []string
+	for i := 0; i < len(rawTokens); i++ {
+		tok := rawTokens[i]
+		// Hyphen range (e.g. "1.0.0 - 2.0.0") is left unparsed (compatible).
+		if tok == "-" {
+			return true
+		}
+		if (tok == ">=" || tok == "<=" || tok == ">" || tok == "<" || tok == "=" || tok == "!=" || tok == "^" || tok == "~") && i+1 < len(rawTokens) {
+			comparators = append(comparators, tok+rawTokens[i+1])
+			i++
+			continue
+		}
+		comparators = append(comparators, tok)
+	}
+
+	for _, comp := range comparators {
+		if !semverComparatorCompatible(comp, cand, candidate, bareIsCaret) {
+			return false
+		}
+	}
+	return true
+}
+
+func semverComparatorCompatible(comp string, cand parsedSemver, candidate string, bareIsCaret bool) bool {
+	s := strings.TrimSpace(comp)
+	if s == "" || s == "*" || strings.EqualFold(s, "x") {
+		return true
+	}
+
 	kind := ""
 	verStr := s
 	switch {
+	case strings.HasPrefix(s, ">="):
+		kind = ">="
+		verStr = strings.TrimSpace(strings.TrimPrefix(s, ">="))
+	case strings.HasPrefix(s, "<="):
+		kind = "<="
+		verStr = strings.TrimSpace(strings.TrimPrefix(s, "<="))
+	case strings.HasPrefix(s, "!="):
+		kind = "!="
+		verStr = strings.TrimSpace(strings.TrimPrefix(s, "!="))
+	case strings.HasPrefix(s, ">"):
+		kind = ">"
+		verStr = strings.TrimSpace(strings.TrimPrefix(s, ">"))
+	case strings.HasPrefix(s, "<"):
+		kind = "<"
+		verStr = strings.TrimSpace(strings.TrimPrefix(s, "<"))
 	case strings.HasPrefix(s, "^"):
 		kind = "^"
 		verStr = strings.TrimSpace(strings.TrimPrefix(s, "^"))
 	case strings.HasPrefix(s, "~"):
 		kind = "~"
 		verStr = strings.TrimSpace(strings.TrimPrefix(s, "~"))
-	case strings.HasPrefix(s, ">="):
-		kind = ">="
-		verStr = strings.TrimSpace(strings.TrimPrefix(s, ">="))
 	case strings.HasPrefix(s, "="):
 		kind = "="
 		verStr = strings.TrimSpace(strings.TrimPrefix(s, "="))
@@ -528,6 +587,17 @@ func semverRangeCompatible(spec string, candidate string, bareIsCaret bool) bool
 		kind = "^"
 	default:
 		kind = "="
+	}
+	verStr = strings.TrimPrefix(verStr, "v")
+
+	// Support partial major / major.minor bounds where .0 is exact (<2, >=1.1, ^1, ~1.2).
+	if kind == "<" || kind == ">=" || kind == "^" || kind == "~" {
+		parts := strings.Split(verStr, ".")
+		if len(parts) == 1 && allDigits(parts[0]) {
+			verStr = parts[0] + ".0.0"
+		} else if len(parts) == 2 && allDigits(parts[0]) && allDigits(parts[1]) {
+			verStr = parts[0] + "." + parts[1] + ".0"
+		}
 	}
 
 	base, ok := parseSemver(verStr)
@@ -541,8 +611,16 @@ func semverRangeCompatible(spec string, candidate string, bareIsCaret bool) bool
 	switch kind {
 	case "=":
 		return cmp == 0
+	case "!=":
+		return cmp != 0
 	case ">=":
 		return cmp >= 0
+	case "<=":
+		return cmp <= 0
+	case ">":
+		return cmp > 0
+	case "<":
+		return cmp < 0
 	case "~":
 		return cmp >= 0 && cand.major.Cmp(base.major) == 0 && cand.minor.Cmp(base.minor) == 0
 	case "^":
@@ -561,16 +639,45 @@ func semverRangeCompatible(spec string, candidate string, bareIsCaret bool) bool
 	}
 }
 
-// pipRangeCompatible checks simple single-comparator PEP 440 specs (==, ===, >=, ~=, ^)
-// against a resolved candidate version. Returns false if the candidate clearly violates it.
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// pipRangeCompatible checks single and comma-separated PEP 440 specifier sets
+// (===, ==, !=, <=, >=, ~=, <, >, ^) against a resolved candidate version.
+// Returns false if the candidate violates any comparator in the specifier set.
 func pipRangeCompatible(spec string, candidate string) bool {
 	s := strings.TrimSpace(spec)
-	if s == "" || strings.ContainsAny(s, ",|") {
+	if s == "" || strings.Contains(s, "|") {
 		return true
 	}
-	for _, op := range []string{"===", "==", ">=", "~=", "^"} {
-		if strings.HasPrefix(s, op) {
-			verStr := strings.TrimSpace(strings.TrimPrefix(s, op))
+	for _, rawClause := range strings.Split(s, ",") {
+		clause := strings.TrimSpace(rawClause)
+		if clause == "" {
+			continue
+		}
+		if !pipComparatorCompatible(clause, candidate) {
+			return false
+		}
+	}
+	return true
+}
+
+func pipComparatorCompatible(clause string, candidate string) bool {
+	for _, op := range []string{"===", "==", "!=", "<=", ">=", "~=", "<", ">", "^"} {
+		if strings.HasPrefix(clause, op) {
+			verStr := strings.TrimSpace(strings.TrimPrefix(clause, op))
+			if strings.Contains(verStr, "*") {
+				return true
+			}
 			cmp, ok := comparePEP440(candidate, verStr)
 			if !ok {
 				return true
@@ -578,9 +685,80 @@ func pipRangeCompatible(spec string, candidate string) bool {
 			switch op {
 			case "===", "==":
 				return cmp == 0
-			case ">=", "~=", "^":
+			case "!=":
+				return cmp != 0
+			case ">=":
 				return cmp >= 0
+			case "<=":
+				return cmp <= 0
+			case ">":
+				return cmp > 0
+			case "<":
+				return cmp < 0
+			case "~=":
+				if cmp < 0 {
+					return false
+				}
+				return pep440CompatibleUpperBound(candidate, verStr)
+			case "^":
+				if cmp < 0 {
+					return false
+				}
+				return pep440CaretUpperBound(candidate, verStr)
 			}
+		}
+	}
+	return true
+}
+
+func pep440CompatibleUpperBound(candidate string, base string) bool {
+	pc, okC := parsePEP440(candidate)
+	pb, okB := parsePEP440(base)
+	if !okC || !okB || len(pb.release) < 2 {
+		return true
+	}
+	if pc.epoch != pb.epoch {
+		return false
+	}
+	prefixLen := len(pb.release) - 1
+	for i := 0; i < prefixLen; i++ {
+		cv := 0
+		if i < len(pc.release) {
+			cv = pc.release[i]
+		}
+		if cv != pb.release[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func pep440CaretUpperBound(candidate string, base string) bool {
+	pc, okC := parsePEP440(candidate)
+	pb, okB := parsePEP440(base)
+	if !okC || !okB || len(pb.release) == 0 {
+		return true
+	}
+	if pc.epoch != pb.epoch {
+		return false
+	}
+	firstNonZero := -1
+	for i, seg := range pb.release {
+		if seg > 0 {
+			firstNonZero = i
+			break
+		}
+	}
+	if firstNonZero < 0 {
+		return true
+	}
+	for i := 0; i <= firstNonZero; i++ {
+		cv := 0
+		if i < len(pc.release) {
+			cv = pc.release[i]
+		}
+		if cv != pb.release[i] {
+			return false
 		}
 	}
 	return true

@@ -166,6 +166,45 @@ steps:
 	}
 }
 
+func TestLoadNormalizesWhitespaceAndRejectsFlagImage(t *testing.T) {
+	t.Parallel()
+
+	manifest, err := Load(writeScenario(t, `
+version: 1
+name: "  demo  "
+image: "  node:22  "
+workdir: "  /app  "
+network:
+  mode: " NONE "
+steps:
+  - name: " install "
+    run: " INSTALL "
+  - name: " exercise "
+    run: " EXERCISE "
+    command: node index.js
+`))
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if manifest.Name != "demo" || manifest.Image != "node:22" || manifest.Workdir != "/app" || manifest.Network.Mode != "none" {
+		t.Fatalf("normalized manifest = %#v, want trimmed fields", manifest)
+	}
+	if manifest.Steps[0].Name != "install" || manifest.Steps[0].Run != "install" {
+		t.Fatalf("normalized step[0] = %#v, want trimmed install step", manifest.Steps[0])
+	}
+
+	if _, err := Load(writeScenario(t, `
+version: 1
+name: bad-image
+image: --privileged
+steps:
+  - name: install
+    run: install
+`)); err == nil || !strings.Contains(err.Error(), "image must not start with '-'") {
+		t.Fatalf("Load(flag image) error = %v, want flag rejection", err)
+	}
+}
+
 func writeScenario(t *testing.T, contents string) string {
 	t.Helper()
 

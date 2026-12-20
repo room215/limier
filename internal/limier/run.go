@@ -248,7 +248,6 @@ func applyTelemetryCoverage(runReport *report.Report) {
 }
 
 type normalizedOptions struct {
-	LimierVersion    string
 	Ecosystem        string
 	PackageName      string
 	CurrentVersion   string
@@ -317,7 +316,6 @@ func normalizeOptions(options Options) (normalizedOptions, error) {
 	}
 
 	return normalizedOptions{
-		LimierVersion:    options.LimierVersion,
 		Ecosystem:        options.Ecosystem,
 		PackageName:      options.PackageName,
 		CurrentVersion:   options.CurrentVersion,

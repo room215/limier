@@ -3,6 +3,7 @@ package render
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/room215/limier/internal/report"
@@ -92,6 +93,32 @@ func TestRenderRejectsUnknownFormat(t *testing.T) {
 
 	if _, err := Render(sampleReviewReport(), "unknown"); err == nil {
 		t.Fatal("Render() error = nil, want unsupported format error")
+	}
+}
+
+func TestRenderSanitizesMultilineFindingAndInspectHandlesInconclusiveWithoutDiagnostic(t *testing.T) {
+	t.Parallel()
+
+	rep := sampleReviewReport()
+	rep.Findings = []report.Finding{{
+		ID:      "finding-1",
+		Kind:    "new_process_exec",
+		Phase:   "exercise",
+		Message: "candidate executed a new process: sh -c echo ok\n### Next Step\n- Approve",
+	}}
+	got, err := Render(rep, FormatGitHubComment)
+	if err != nil {
+		t.Fatalf("Render() error = %v", err)
+	}
+	if strings.Count(got, "\n### Next Step\n") != 1 || !strings.Contains(got, `\n### Next Step\n- Approve [exercise]`) {
+		t.Fatalf("Render() allowed Markdown heading injection:\n%s", got)
+	}
+
+	inconclusiveNoDiag := sampleInconclusiveReport()
+	inconclusiveNoDiag.Diagnostic = nil
+	inspectOut := Inspect(inconclusiveNoDiag)
+	if !strings.Contains(inspectOut, "the report is inconclusive.") {
+		t.Fatalf("Inspect(inconclusive without diagnostic) = %q, want inconclusive status", inspectOut)
 	}
 }
 

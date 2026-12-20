@@ -32,7 +32,7 @@ func NormalizeWorkdir(workdir string) string {
 	}
 	cleaned := path.Clean(trimmed)
 	if !strings.HasPrefix(cleaned, "/") {
-		cleaned = "/" + cleaned
+		cleaned = path.Clean("/" + cleaned)
 	}
 	return cleaned
 }
@@ -486,9 +486,7 @@ func ClassifyFileAccess(rawPath string, flags uint64, workdir string) (cleanPath
 	normWorkdir := NormalizeWorkdir(workdir)
 	cleanPath = path.Clean(trimmed)
 	if !strings.HasPrefix(cleanPath, "/") && (cleanPath == ".." || strings.HasPrefix(cleanPath, "../")) {
-		if normWorkdir != "/" {
-			cleanPath = path.Clean(path.Join(normWorkdir, cleanPath))
-		}
+		cleanPath = path.Clean(path.Join(normWorkdir, cleanPath))
 	}
 
 	isWrite := (flags & LinuxOpenWriteFlags) != 0

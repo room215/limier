@@ -40,10 +40,14 @@ func Inspect(runReport report.Report) string {
 	lines = append(lines, fmt.Sprintf("- Candidate stability: %d repeat(s), stable `%t`", runReport.Candidate.Summary.RunCount, runReport.Candidate.Stable))
 
 	if runReport.Diagnostic == nil {
-		lines = append(lines, "- Diagnostic status: no structured diagnostic; the report is conclusive.")
+		if runReport.Inconclusive() {
+			lines = append(lines, "- Diagnostic status: no structured diagnostic; the report is inconclusive.")
+		} else {
+			lines = append(lines, "- Diagnostic status: no structured diagnostic; the report is conclusive.")
+		}
 		lines = append(lines, "")
 		lines = append(lines, "## What To Inspect", "")
-		lines = append(lines, fmt.Sprintf("- Review the %d finding(s) and supporting evidence under `%s`.", len(runReport.Findings), report.DisplayValue(runReport.Evidence.RootPath)))
+		lines = append(lines, fmt.Sprintf("- Review the %d finding(s) and supporting evidence under `%s`.", len(runReport.Findings), report.SanitizeMarkdownLine(report.DisplayValue(runReport.Evidence.RootPath))))
 		lines = append(lines, "")
 		return strings.Join(lines, "\n")
 	}
@@ -52,17 +56,17 @@ func Inspect(runReport report.Report) string {
 	lines = append(lines, "")
 	lines = append(lines, "## Diagnostic", "")
 	lines = append(lines, fmt.Sprintf("- Category: `%s`", runReport.Diagnostic.Category))
-	lines = append(lines, fmt.Sprintf("- Code: `%s`", report.DisplayValue(runReport.Diagnostic.Code)))
-	lines = append(lines, fmt.Sprintf("- Summary: %s", report.DisplayValue(runReport.Diagnostic.Summary)))
+	lines = append(lines, fmt.Sprintf("- Code: `%s`", report.SanitizeMarkdownLine(report.DisplayValue(runReport.Diagnostic.Code))))
+	lines = append(lines, fmt.Sprintf("- Summary: %s", report.SanitizeMarkdownLine(report.DisplayValue(runReport.Diagnostic.Summary))))
 	if runReport.Diagnostic.SuggestedAction != "" {
-		lines = append(lines, fmt.Sprintf("- Suggested action: %s", runReport.Diagnostic.SuggestedAction))
+		lines = append(lines, fmt.Sprintf("- Suggested action: %s", report.SanitizeMarkdownLine(runReport.Diagnostic.SuggestedAction)))
 	}
 	if len(runReport.Diagnostic.Evidence) > 0 {
 		for _, path := range runReport.Diagnostic.Evidence {
-			lines = append(lines, fmt.Sprintf("- Diagnostic evidence: %s", path))
+			lines = append(lines, fmt.Sprintf("- Diagnostic evidence: %s", report.SanitizeMarkdownLine(path)))
 		}
 	} else {
-		lines = append(lines, fmt.Sprintf("- Evidence root: %s", report.DisplayValue(runReport.Evidence.RootPath)))
+		lines = append(lines, fmt.Sprintf("- Evidence root: %s", report.SanitizeMarkdownLine(report.DisplayValue(runReport.Evidence.RootPath))))
 	}
 	lines = append(lines, "")
 	lines = append(lines, "## What To Inspect", "")
@@ -101,13 +105,17 @@ func renderSurface(runReport report.Report, title string, findingLimit int) stri
 	lines = append(lines, "")
 	lines = append(lines, "### Why", "")
 	if runReport.Diagnostic != nil {
-		lines = append(lines, fmt.Sprintf("- Inconclusive diagnostic: %s", runReport.Diagnostic.Summary))
+		lines = append(lines, fmt.Sprintf("- Inconclusive diagnostic: %s", report.SanitizeMarkdownLine(runReport.Diagnostic.Summary)))
 		lines = append(lines, fmt.Sprintf("- Diagnostic category: `%s`", runReport.Diagnostic.Category))
 		if runReport.Diagnostic.SuggestedAction != "" {
-			lines = append(lines, fmt.Sprintf("- Suggested action: %s", runReport.Diagnostic.SuggestedAction))
+			lines = append(lines, fmt.Sprintf("- Suggested action: %s", report.SanitizeMarkdownLine(runReport.Diagnostic.SuggestedAction)))
 		}
 	} else if runReport.Telemetry.Status == report.TelemetryStatusDisabled {
-		lines = append(lines, "- Kernel-level telemetry was disabled, so this comparison requires human review.")
+		if runReport.OperatorRecommendation == verdict.RecommendationBlock {
+			lines = append(lines, "- Kernel-level telemetry was disabled, so telemetry coverage was unavailable while a hard-block rule matched.")
+		} else {
+			lines = append(lines, "- Kernel-level telemetry was disabled, so this comparison requires human review.")
+		}
 		for _, hit := range runReport.RuleHits {
 			lines = append(lines, hit.FormatLine())
 		}
@@ -121,7 +129,7 @@ func renderSurface(runReport report.Report, title string, findingLimit int) stri
 
 	lines = append(lines, "")
 	lines = append(lines, "### Next Step", "")
-	lines = append(lines, fmt.Sprintf("- %s", nextStep(runReport)))
+	lines = append(lines, fmt.Sprintf("- %s", report.SanitizeMarkdownLine(nextStep(runReport))))
 	lines = append(lines, "")
 
 	return strings.Join(lines, "\n")

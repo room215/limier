@@ -1,12 +1,13 @@
 package fsutil
 
 import (
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
 )
 
-func TestCopyTreeCopiesRootEvenWhenRootNameWouldNormallyBeSkipped(t *testing.T) {
+func TestCopyTreeWithOptionsCopiesRootEvenWhenRootNameWouldNormallyBeSkipped(t *testing.T) {
 	t.Parallel()
 
 	parent := t.TempDir()
@@ -21,8 +22,8 @@ func TestCopyTreeCopiesRootEvenWhenRootNameWouldNormallyBeSkipped(t *testing.T) 
 	}
 
 	dst := filepath.Join(t.TempDir(), "workspace")
-	if err := CopyTree(src, dst); err != nil {
-		t.Fatalf("CopyTree() error = %v", err)
+	if err := CopyTreeWithOptions(src, dst, CopyOptions{}); err != nil {
+		t.Fatalf("CopyTreeWithOptions() error = %v", err)
 	}
 
 	data, err := os.ReadFile(filepath.Join(dst, "package.json"))
@@ -81,12 +82,37 @@ func TestCopyTreeSkipsCargoTargetAndCopiesReadOnlyFixtureDirs(t *testing.T) {
 		t.Fatalf("copied file = %q, want %q", string(data), "hello")
 	}
 
-	// Default CopyTree preserves top-level target for non-cargo ecosystems.
+	// Default CopyOptions preserves top-level target for non-cargo ecosystems.
 	nonCargoDst := filepath.Join(t.TempDir(), "non-cargo")
-	if err := CopyTree(src, nonCargoDst); err != nil {
-		t.Fatalf("CopyTree() error = %v", err)
+	if err := CopyTreeWithOptions(src, nonCargoDst, CopyOptions{}); err != nil {
+		t.Fatalf("CopyTreeWithOptions() error = %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(nonCargoDst, "target", "debug", "big.bin")); err != nil {
-		t.Fatalf("default CopyTree should preserve target directory for non-cargo ecosystems: %v", err)
+		t.Fatalf("default CopyTreeWithOptions should preserve target directory for non-cargo ecosystems: %v", err)
+	}
+}
+
+func TestCopyTreeWithOptionsRejectsRootAndNestedSymlinks(t *testing.T) {
+	t.Parallel()
+
+	realDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(realDir, "file.txt"), []byte("hi"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+
+	rootLink := filepath.Join(t.TempDir(), "root-link")
+	if err := os.Symlink(realDir, rootLink); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+	if err := CopyTreeWithOptions(rootLink, filepath.Join(t.TempDir(), "dst"), CopyOptions{}); !errors.Is(err, ErrSymlinkUnsupported) {
+		t.Fatalf("CopyTreeWithOptions(root symlink) error = %v, want ErrSymlinkUnsupported", err)
+	}
+
+	nestedSrc := t.TempDir()
+	if err := os.Symlink(filepath.Join(realDir, "file.txt"), filepath.Join(nestedSrc, "link.txt")); err != nil {
+		t.Fatalf("Symlink() error = %v", err)
+	}
+	if err := CopyTreeWithOptions(nestedSrc, filepath.Join(t.TempDir(), "dst2"), CopyOptions{}); !errors.Is(err, ErrSymlinkUnsupported) {
+		t.Fatalf("CopyTreeWithOptions(nested symlink) error = %v, want ErrSymlinkUnsupported", err)
 	}
 }

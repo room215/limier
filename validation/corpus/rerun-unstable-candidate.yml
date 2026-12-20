@@ -26,3 +26,9 @@ candidate:
           intent: install
           command: npm install
           stdout: installed cleanly
+    - exit_code: 0
+      steps:
+        - name: install dependency
+          intent: install
+          command: npm install
+          stdout: installed with nondeterministic drift

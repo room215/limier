@@ -344,8 +344,7 @@ func removeDependencyReference(ecosystem string, workspace string, dependency st
 		}
 		dependencies := manifest["dependencies"].(map[string]any)
 		delete(dependencies, dependency)
-		writeJSONFileNoHelper(path, manifest)
-		return nil
+		return writeJSONFileErr(path, manifest)
 	case "pip":
 		return os.WriteFile(filepath.Join(workspace, "requirements.txt"), []byte("urllib3==2.2.1\n"), 0o644)
 	case "cargo":
@@ -387,15 +386,13 @@ func writeJSONFile(t *testing.T, path string, value any) {
 	writeTextFile(t, path, string(data))
 }
 
-func writeJSONFileNoHelper(path string, value any) {
+func writeJSONFileErr(path string, value any) error {
 	data, err := json.MarshalIndent(value, "", "  ")
 	if err != nil {
-		panic(err)
+		return err
 	}
 	data = append(data, '\n')
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		panic(err)
-	}
+	return os.WriteFile(path, data, 0o644)
 }
 
 func writeTextFile(t *testing.T, path string, contents string) {

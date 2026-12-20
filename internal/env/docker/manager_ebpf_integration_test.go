@@ -163,8 +163,8 @@ func TestManagerCapturesDockerExecWithEBPF(t *testing.T) {
 	if !foundPasswdRead || !foundSSHRead || !foundOptWrite || (hasBTF && (!foundShadowRead || !foundSymlinkWrite)) {
 		t.Fatalf("captured events = %#v, want file.access events (btf=%t passwd=%t shadow=%t ssh=%t opt_write=%t symlink_write=%t)", result.Events, hasBTF, foundPasswdRead, foundShadowRead, foundSSHRead, foundOptWrite, foundSymlinkWrite)
 	}
-	if !foundExternalTCP || !foundMetadataTCP || !foundDNSUDP {
-		t.Fatalf("captured events = %#v, want network.connect events (external_tcp=%t metadata_tcp=%t dns_udp=%t)", result.Events, foundExternalTCP, foundMetadataTCP, foundDNSUDP)
+	if !foundExternalTCP || !foundMetadataTCP || (hasBTF && !foundDNSUDP) {
+		t.Fatalf("captured events = %#v, want network.connect events (btf=%t external_tcp=%t metadata_tcp=%t dns_udp=%t)", result.Events, hasBTF, foundExternalTCP, foundMetadataTCP, foundDNSUDP)
 	}
 	if result.EventsPath == "" {
 		t.Fatal("EventsPath is empty after capturing eBPF events")

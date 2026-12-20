@@ -1,6 +1,7 @@
 package depdiff
 
 import (
+	"bytes"
 	"fmt"
 	"path"
 	"sort"
@@ -10,7 +11,6 @@ import (
 )
 
 type cargoDepSpec struct {
-	section     string
 	alias       string
 	name        string
 	rawSpec     string
@@ -112,11 +112,7 @@ func extractCargoChanges(changes []FileChange) Result {
 
 			switch {
 			case !inBase && inHead:
-				if headSpec.workspace && !headSpec.nonRegistry {
-					// Member crate started inheriting an existing workspace dependency;
-					// if the workspace root Cargo.toml or Cargo.lock added a new crate, that file flags it.
-					// Still flag if no lockfile upgrade covered it? Wait: adding a dep to a member crate
-					// can pull in a crate from workspace.dependencies that wasn't used before -> Issue.
+				if headSpec.workspace {
 					result.Issues = append(result.Issues, Issue{
 						Ecosystem: "cargo",
 						Package:   crateName,
@@ -233,13 +229,13 @@ func extractCargoChanges(changes []FileChange) Result {
 					continue
 				}
 
-				// Range spec (including bare "1.2.3" which means "^1.2.3"): accepted ONLY when Cargo.lock resolved a compatible clean Upgrade (H4).
-				if len(matchingLock) == 1 && semverRangeCompatible(headSpec.rawSpec, matchingLock[0].CandidateVersion, true) {
+				// Range spec (including bare "1.2.3" which means "^1.2.3"): accepted ONLY when Cargo.lock resolved a unique compatible clean Upgrade (H4).
+				if lockUpgrade, ok := uniqueMatchingLockUpgrade(matchingLock); ok && semverRangeCompatible(headSpec.rawSpec, lockUpgrade.CandidateVersion, true) {
 					result.Upgrades = append(result.Upgrades, Upgrade{
 						Ecosystem:        "cargo",
 						Package:          crateName,
-						CurrentVersion:   matchingLock[0].CurrentVersion,
-						CandidateVersion: matchingLock[0].CandidateVersion,
+						CurrentVersion:   lockUpgrade.CurrentVersion,
+						CandidateVersion: lockUpgrade.CandidateVersion,
 						SourceFiles:      []string{mf.Path},
 					})
 					continue
@@ -259,7 +255,7 @@ func extractCargoChanges(changes []FileChange) Result {
 }
 
 func parseCargoTOML(data []byte) (map[string]cargoDepSpec, map[string]any, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return map[string]cargoDepSpec{}, map[string]any{}, nil
 	}
 
@@ -284,7 +280,6 @@ func parseCargoTOML(data []byte) (map[string]cargoDepSpec, map[string]any, error
 				trimmed := strings.TrimSpace(v)
 				ver, exact := normalizeExactCargoManifestPin(trimmed)
 				deps[slotKey] = cargoDepSpec{
-					section:  sectionLabel,
 					alias:    aliasKey,
 					name:     aliasKey,
 					rawSpec:  trimmed,
@@ -306,7 +301,6 @@ func parseCargoTOML(data []byte) (map[string]cargoDepSpec, map[string]any, error
 				}
 				if badKey != "" {
 					deps[slotKey] = cargoDepSpec{
-						section:     sectionLabel,
 						alias:       aliasKey,
 						name:        pkgName,
 						rawSpec:     badKey,
@@ -317,7 +311,6 @@ func parseCargoTOML(data []byte) (map[string]cargoDepSpec, map[string]any, error
 				}
 				if ws, ok := v["workspace"].(bool); ok && ws {
 					deps[slotKey] = cargoDepSpec{
-						section:   sectionLabel,
 						alias:     aliasKey,
 						name:      pkgName,
 						rawSpec:   "workspace=true",
@@ -329,7 +322,6 @@ func parseCargoTOML(data []byte) (map[string]cargoDepSpec, map[string]any, error
 					trimmed := strings.TrimSpace(verStr)
 					ver, exact := normalizeExactCargoManifestPin(trimmed)
 					deps[slotKey] = cargoDepSpec{
-						section:  sectionLabel,
 						alias:    aliasKey,
 						name:     pkgName,
 						rawSpec:  trimmed,
@@ -338,7 +330,6 @@ func parseCargoTOML(data []byte) (map[string]cargoDepSpec, map[string]any, error
 					}
 				} else {
 					deps[slotKey] = cargoDepSpec{
-						section:     sectionLabel,
 						alias:       aliasKey,
 						name:        pkgName,
 						rawSpec:     "missing-version",
@@ -396,7 +387,7 @@ func parseCargoLockChange(change FileChange) (parsedLock, []Issue) {
 }
 
 func parseCargoLockEntries(data []byte) ([]lockEntry, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, nil
 	}
 	var doc struct {

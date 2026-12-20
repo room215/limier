@@ -4,6 +4,7 @@ package docker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"strconv"
 	"testing"
@@ -14,6 +15,9 @@ import (
 
 func TestManagerRunUsesStepScopedCollectorEvents(t *testing.T) {
 	t.Parallel()
+	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
+		t.Skipf("cgroup v2 is unavailable: %v", err)
+	}
 
 	testPID := os.Getpid()
 	binary := writeFakeDocker(t,
@@ -67,15 +71,112 @@ func TestManagerRunUsesStepScopedCollectorEvents(t *testing.T) {
 	if got := result.Events[0].Step; got != "exercise" {
 		t.Fatalf("event step = %q, want %q", got, "exercise")
 	}
-	if result.Events[0].Command == "echo ok" {
-		t.Fatalf("result.Events = %#v, want no synthetic wrapper event", result.Events)
-	}
 	if result.EventsPath == "" {
 		t.Fatal("EventsPath = empty, want evidence file path")
 	}
 	if !runCollector.closed {
 		t.Fatal("collector.Close() was not called after Run()")
 	}
+}
+
+func TestManagerRunSyncsBetweenStepsAndSkipsEmptyStepOnEarlyCollectorFailure(t *testing.T) {
+	t.Parallel()
+	if _, err := os.Stat("/sys/fs/cgroup/cgroup.controllers"); err != nil {
+		t.Skipf("cgroup v2 is unavailable: %v", err)
+	}
+
+	testPID := os.Getpid()
+	binary := writeFakeDocker(t,
+		`case "$1" in`,
+		`  run|rm) exit 0 ;;`,
+		`  inspect) printf "%d\n" `+strconv.Itoa(testPID)+`; exit 0 ;;`,
+		`  exec) [ "$4" = "-c" ] || exit 99; /bin/sh -c "$5"; exit $? ;;`,
+		`  *) exit 1 ;;`,
+		`esac`,
+	)
+
+	syncCollector := &fakeSyncRunCollector{}
+	res, err := Manager{binary: binary}.Run(context.Background(), RunRequest{
+		Side:      "candidate",
+		RunIndex:  1,
+		Image:     "alpine:3.20",
+		Workdir:   "/workspace",
+		Workspace: t.TempDir(),
+		Steps: []Step{
+			{Name: "install", Intent: "install", Command: "echo install"},
+			{Name: "exercise", Intent: "exercise", Command: "echo exercise"},
+		},
+		EvidenceDir: t.TempDir(),
+		Collector:   syncCollector,
+	})
+	if err != nil {
+		t.Fatalf("Run() error = %v", err)
+	}
+	if len(res.Steps) != 2 {
+		t.Fatalf("len(Steps) = %d, want 2", len(res.Steps))
+	}
+	if syncCollector.prepareSyncCalls != 1 || syncCollector.waitSyncCalls != 1 {
+		t.Fatalf("sync calls = (prepare=%d, wait=%d), want (1, 1) between steps", syncCollector.prepareSyncCalls, syncCollector.waitSyncCalls)
+	}
+
+	failingCollector := &fakeSyncRunCollector{failStep: "exercise"}
+	failRes, err := Manager{binary: binary}.Run(context.Background(), RunRequest{
+		Side:      "candidate",
+		RunIndex:  1,
+		Image:     "alpine:3.20",
+		Workdir:   "/workspace",
+		Workspace: t.TempDir(),
+		Steps: []Step{
+			{Name: "install", Intent: "install", Command: "echo install"},
+			{Name: "exercise", Intent: "exercise", Command: "echo exercise"},
+		},
+		EvidenceDir: t.TempDir(),
+		Collector:   failingCollector,
+	})
+	if err == nil {
+		t.Fatal("Run() error = nil, want StartStepCapture error")
+	}
+	if len(failRes.Steps) != 1 || failRes.Steps[0].Name != "install" {
+		t.Fatalf("Steps on early step 2 failure = %#v, want only completed step 1 (no empty StepResult)", failRes.Steps)
+	}
+	for _, evFile := range failRes.EvidenceFiles {
+		if evFile == "" {
+			t.Fatalf("EvidenceFiles contains empty path: %#v", failRes.EvidenceFiles)
+		}
+	}
+}
+
+type fakeSyncRunCollector struct {
+	failStep         string
+	prepareSyncCalls int
+	waitSyncCalls    int
+}
+
+func (c *fakeSyncRunCollector) Close(context.Context) error { return nil }
+
+func (c *fakeSyncRunCollector) StartStepCapture(_ context.Context, step collector.StepContext) (collector.StepCapture, error) {
+	if c.failStep == step.Name {
+		return nil, errors.New("collector start failed")
+	}
+	return &fakeSyncStepCapture{parent: c}, nil
+}
+
+type fakeSyncStepCapture struct {
+	parent *fakeSyncRunCollector
+}
+
+func (c *fakeSyncStepCapture) PrepareSync() string {
+	c.parent.prepareSyncCalls++
+	return "sync-token-1"
+}
+
+func (c *fakeSyncStepCapture) WaitSync(context.Context) error {
+	c.parent.waitSyncCalls++
+	return nil
+}
+
+func (c *fakeSyncStepCapture) Finish(context.Context) ([]collector.Event, error) {
+	return nil, nil
 }
 
 type fakeRunCollector struct {

@@ -262,17 +262,13 @@ func updateDependencyTable(rawTable any, dependency string, version string) (upd
 }
 
 func matchesDependency(key string, rawValue any, dependency string) bool {
-	if normalizeDependencyName(key) == normalizeDependencyName(dependency) {
-		return true
+	if value, ok := rawValue.(map[string]any); ok {
+		if pkgName, ok := value["package"].(string); ok && strings.TrimSpace(pkgName) != "" {
+			return normalizeDependencyName(pkgName) == normalizeDependencyName(dependency)
+		}
 	}
 
-	value, ok := rawValue.(map[string]any)
-	if !ok {
-		return false
-	}
-
-	pkgName, ok := value["package"].(string)
-	return ok && normalizeDependencyName(pkgName) == normalizeDependencyName(dependency)
+	return normalizeDependencyName(key) == normalizeDependencyName(dependency)
 }
 
 func rewriteDependencyValue(rawValue any, dependency string, version string) (rewriteResult, error) {

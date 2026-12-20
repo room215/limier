@@ -1,6 +1,7 @@
 package depdiff
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -8,13 +9,21 @@ import (
 	"testing"
 )
 
+func extractChanges(changes []FileChange) Result {
+	return ExtractChangesWithOptions(changes, ExtractOptions{})
+}
+
+func extractGit(ctx context.Context, repoDir string, baseRef string, headRef string) (Result, error) {
+	return ExtractGitWithOptions(ctx, repoDir, baseRef, headRef, ExtractOptions{})
+}
+
 func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Parallel()
 
 	t.Run("exact package.json pin without lockfile succeeds", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{{
+		res := extractChanges([]FileChange{{
 			Path:        "package.json",
 			Status:      "M",
 			BaseContent: []byte(`{"dependencies":{"left-pad":"1.0.0"}}`),
@@ -29,7 +38,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("range spec without lockfile requires review (H4)", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{{
+		res := extractChanges([]FileChange{{
 			Path:        "package.json",
 			Status:      "M",
 			BaseContent: []byte(`{"dependencies":{"left-pad":"^1.0.0"}}`),
@@ -43,7 +52,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("range spec with verified package-lock.json succeeds cleanly", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{
+		res := extractChanges([]FileChange{
 			{
 				Path:        "package.json",
 				Status:      "M",
@@ -86,7 +95,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("C1 PoC: swapped resolved tarball URL on version bump is flagged", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{
+		res := extractChanges([]FileChange{
 			{
 				Path:        "package.json",
 				Status:      "M",
@@ -127,7 +136,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("C1: same-host package substitution in resolved URL is flagged", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{{
+		res := extractChanges([]FileChange{{
 			Path:   "package-lock.json",
 			Status: "M",
 			BaseContent: []byte(`{
@@ -157,7 +166,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("C1: swapped integrity with unchanged version is flagged", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{{
+		res := extractChanges([]FileChange{{
 			Path:   "package-lock.json",
 			Status: "M",
 			BaseContent: []byte(`{
@@ -190,7 +199,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("C2a & C2b PoC: paired lockfile still catches evil transitive swap and hidden addition", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{
+		res := extractChanges([]FileChange{
 			{
 				Path:        "package.json",
 				Status:      "M",
@@ -247,7 +256,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("C2e: nested node_modules tampering and v1 nested dependencies are caught", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{{
+		res := extractChanges([]FileChange{{
 			Path:   "package-lock.json",
 			Status: "M",
 			BaseContent: []byte(`{
@@ -283,7 +292,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 		}})
 		assertIssueContains(t, res.Issues, "evil.example")
 
-		resV1 := ExtractChanges([]FileChange{{
+		resV1 := extractChanges([]FileChange{{
 			Path:   "package-lock.json",
 			Status: "M",
 			BaseContent: []byte(`{
@@ -330,7 +339,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("hoisting unchanged package to new location does not produce false issue", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{{
+		res := extractChanges([]FileChange{{
 			Path:   "package-lock.json",
 			Status: "M",
 			BaseContent: []byte(`{
@@ -373,7 +382,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("H5: multiple lockfiles in same directory are both diffed", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{
+		res := extractChanges([]FileChange{
 			{
 				Path:        "package-lock.json",
 				Status:      "M",
@@ -399,7 +408,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("B6: yarn classic registry.yarnpkg.com + #sha1 and yarn berry builtin compat patch + cacheKey", func(t *testing.T) {
 		t.Parallel()
 
-		resClassic := ExtractChanges([]FileChange{{
+		resClassic := extractChanges([]FileChange{{
 			Path:   "yarn.lock",
 			Status: "M",
 			BaseContent: []byte(`# yarn lockfile v1
@@ -422,7 +431,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 
 		// Yarn Berry 4 real dual-block layout (plain npm: + optional!builtin<compat/typescript>)
 		// and Yarn 3 (~builtin<compat/typescript>) must both upgrade cleanly with 0 issues (B6).
-		resBerryOK := ExtractChanges([]FileChange{{
+		resBerryOK := extractChanges([]FileChange{{
 			Path:   "yarn.lock",
 			Status: "M",
 			BaseContent: []byte(`__metadata:
@@ -470,7 +479,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 		assertUpgrade(t, resBerryOK.Upgrades[0], "npm", "resolve", "1.22.4", "1.22.8")
 		assertUpgrade(t, resBerryOK.Upgrades[1], "npm", "typescript", "5.3.3", "5.4.5")
 
-		resBerryUserPatch := ExtractChanges([]FileChange{{
+		resBerryUserPatch := extractChanges([]FileChange{{
 			Path:   "yarn.lock",
 			Status: "M",
 			BaseContent: []byte(`__metadata:
@@ -495,7 +504,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 		assertIssueContains(t, resBerryUserPatch.Issues, "non-builtin yarn patch")
 
 		// Yarn Berry cacheKey change emits ONE metadata issue, not N checksum issues.
-		resCacheKey := ExtractChanges([]FileChange{{
+		resCacheKey := extractChanges([]FileChange{{
 			Path:   "yarn.lock",
 			Status: "M",
 			BaseContent: []byte(`__metadata:
@@ -536,7 +545,7 @@ func TestExtractChangesNPMHardening(t *testing.T) {
 	t.Run("M3: pnpm v5 peer suffixes and scoped/underscore names parsed accurately", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{{
+		res := extractChanges([]FileChange{{
 			Path:   "pnpm-lock.yaml",
 			Status: "M",
 			BaseContent: []byte(`lockfileVersion: 5.4
@@ -568,7 +577,7 @@ packages:
 	t.Run("H3 & B6: package.json overrides/packageManager/aliases and workspace target changes", func(t *testing.T) {
 		t.Parallel()
 
-		res := ExtractChanges([]FileChange{{
+		res := extractChanges([]FileChange{{
 			Path:   "package.json",
 			Status: "M",
 			BaseContent: []byte(`{
@@ -587,7 +596,7 @@ packages:
 		assertIssueContains(t, res.Issues, `"packageManager"`)
 
 		// Workspace version bump with same target allowed; changing target flagged.
-		resWS := ExtractChanges([]FileChange{{
+		resWS := extractChanges([]FileChange{{
 			Path:   "package-lock.json",
 			Status: "M",
 			BaseContent: []byte(`{
@@ -619,7 +628,7 @@ packages:
 			t.Fatalf("resWS = %#v, want workspace bump allowed and 1 left-pad upgrade", resWS)
 		}
 
-		resWSTargetChange := ExtractChanges([]FileChange{{
+		resWSTargetChange := extractChanges([]FileChange{{
 			Path:   "package-lock.json",
 			Status: "M",
 			BaseContent: []byte(`{
@@ -642,7 +651,7 @@ packages:
 		t.Parallel()
 
 		// Manifest exact downgrade is flagged even when lockfile baseline was lower.
-		resManifestDown := ExtractChanges([]FileChange{
+		resManifestDown := extractChanges([]FileChange{
 			{
 				Path:        "package.json",
 				Status:      "M",
@@ -659,7 +668,7 @@ packages:
 		assertIssueContains(t, resManifestDown.Issues, "downgraded from 2.0.0 to 1.5.0")
 
 		// Manifest range ^1.0.0 -> ^3.0.0 is NOT satisfied by lockfile candidate 2.0.0.
-		resRangeMismatch := ExtractChanges([]FileChange{
+		resRangeMismatch := extractChanges([]FileChange{
 			{
 				Path:        "package.json",
 				Status:      "M",
@@ -675,7 +684,7 @@ packages:
 		})
 		assertIssueContains(t, resRangeMismatch.Issues, "not an exact pin")
 
-		resDown := ExtractChanges([]FileChange{{
+		resDown := extractChanges([]FileChange{{
 			Path:        "package.json",
 			Status:      "M",
 			BaseContent: []byte(`{"dependencies":{"left-pad":"1.2.0"}}`),
@@ -686,7 +695,7 @@ packages:
 		}
 		assertIssueContains(t, resDown.Issues, "downgraded")
 
-		resBadName := ExtractChanges([]FileChange{{
+		resBadName := extractChanges([]FileChange{{
 			Path:        "package-lock.json",
 			Status:      "M",
 			BaseContent: []byte(`{"lockfileVersion":3,"packages":{}}`),
@@ -694,7 +703,7 @@ packages:
 		}})
 		assertIssueContains(t, resBadName.Issues, "invalid npm package name")
 
-		resAddLock := ExtractChanges([]FileChange{{
+		resAddLock := extractChanges([]FileChange{{
 			Path:        "package-lock.json",
 			Status:      "A",
 			HeadContent: []byte(`{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1.0.0"},"node_modules/b":{"version":"2.0.0"}}}`),
@@ -703,7 +712,7 @@ packages:
 			t.Fatalf("resAddLock.Issues = %#v, want 1 whole-lockfile issue", resAddLock.Issues)
 		}
 
-		resDelLock := ExtractChanges([]FileChange{{
+		resDelLock := extractChanges([]FileChange{{
 			Path:        "package-lock.json",
 			Status:      "D",
 			BaseContent: []byte(`{"lockfileVersion":3,"packages":{"node_modules/a":{"version":"1.0.0"}}}`),
@@ -721,7 +730,7 @@ func TestExtractChangesPIPHardening(t *testing.T) {
 		t.Parallel()
 
 		// Clean exact pin bump with matching --hash update.
-		res := ExtractChanges([]FileChange{{
+		res := extractChanges([]FileChange{{
 			Path:   "requirements/prod.txt",
 			Status: "M",
 			BaseContent: []byte(`requests==2.31.0 \
@@ -742,7 +751,7 @@ urllib3==2.2.1 ; python_version >= "3.10"
 		assertUpgrade(t, res.Upgrades[1], "pip", "urllib3", "1.26.18", "1.26.19")
 
 		// Same version with changed --hash is flagged.
-		resHash := ExtractChanges([]FileChange{{
+		resHash := extractChanges([]FileChange{{
 			Path:        "requirements.txt",
 			Status:      "M",
 			BaseContent: []byte("six==1.16.0 --hash=sha256:aaa\n"),
@@ -751,7 +760,7 @@ urllib3==2.2.1 ; python_version >= "3.10"
 		assertIssueContains(t, resHash.Issues, "changed --hash values")
 
 		// Changing extras (e.g. requests -> requests[socks]) is flagged.
-		resExtras := ExtractChanges([]FileChange{{
+		resExtras := extractChanges([]FileChange{{
 			Path:        "requirements.txt",
 			Status:      "M",
 			BaseContent: []byte("requests==2.32.0\n"),
@@ -760,7 +769,7 @@ urllib3==2.2.1 ; python_version >= "3.10"
 		assertIssueContains(t, resExtras.Issues, "changed extras")
 
 		// Added -r / --no-binary / --config-settings line is flagged via allowlist (H3 + Medium).
-		resOpt := ExtractChanges([]FileChange{{
+		resOpt := extractChanges([]FileChange{{
 			Path:        "requirements.txt",
 			Status:      "M",
 			BaseContent: []byte("six==1.16.0\n"),
@@ -769,7 +778,7 @@ urllib3==2.2.1 ; python_version >= "3.10"
 		assertIssueContains(t, resOpt.Issues, "pip option or include line changed")
 
 		// Range >= without lockfile is flagged (H4).
-		resRange := ExtractChanges([]FileChange{{
+		resRange := extractChanges([]FileChange{{
 			Path:        "requirements.txt",
 			Status:      "M",
 			BaseContent: []byte("requests>=2.31.0\n"),
@@ -785,7 +794,7 @@ urllib3==2.2.1 ; python_version >= "3.10"
 		t.Parallel()
 
 		// Clean pyproject range + uv.lock PyPI transition + unchanged editable member bump.
-		resOK := ExtractChanges([]FileChange{
+		resOK := extractChanges([]FileChange{
 			{
 				Path:        "pyproject.toml",
 				Status:      "M",
@@ -827,7 +836,7 @@ wheels = [{ url = "https://files.pythonhosted.org/packages/b/httpx-0.28.1-py3-no
 		assertUpgrade(t, resOK.Upgrades[0], "pip", "httpx", "0.27.2", "0.28.1")
 
 		// C1 PoC: uv.lock swapped registry URL to evil.example.
-		resEvil := ExtractChanges([]FileChange{{
+		resEvil := extractChanges([]FileChange{{
 			Path:   "uv.lock",
 			Status: "M",
 			BaseContent: []byte(`
@@ -846,7 +855,7 @@ source = { registry = "https://evil.example/simple" }
 		assertIssueContains(t, resEvil.Issues, "non-PyPI uv.lock source")
 
 		// H3: pyproject [tool.uv] and [build-system] changes are flagged.
-		resPyproj := ExtractChanges([]FileChange{{
+		resPyproj := extractChanges([]FileChange{{
 			Path:   "pyproject.toml",
 			Status: "M",
 			BaseContent: []byte(`
@@ -871,7 +880,7 @@ six = { git = "https://evil.example/six.git" }
 	t.Run("poetry.lock hash tampering and Pipfile [[source]] changes are flagged", func(t *testing.T) {
 		t.Parallel()
 
-		resPoetry := ExtractChanges([]FileChange{{
+		resPoetry := extractChanges([]FileChange{{
 			Path:   "poetry.lock",
 			Status: "M",
 			BaseContent: []byte(`
@@ -889,7 +898,7 @@ files = [{file = "six-1.16.0-py2.py3-none-any.whl", hash = "sha256:tampered"}]
 		}})
 		assertIssueContains(t, resPoetry.Issues, "changed source or integrity without changing version")
 
-		resPipfile := ExtractChanges([]FileChange{
+		resPipfile := extractChanges([]FileChange{
 			{
 				Path:   "Pipfile",
 				Status: "M",
@@ -920,7 +929,7 @@ six = "==1.17.0"
 		assertIssueContains(t, resPipfile.Issues, "Pipfile [[source]] changed")
 
 		// Pipfile entry with missing version (Pipenv treats as "*") must never be dropped.
-		resPipfileNoVer := ExtractChanges([]FileChange{{
+		resPipfileNoVer := extractChanges([]FileChange{{
 			Path:        "Pipfile",
 			Status:      "M",
 			BaseContent: []byte("[packages]\nsix = \"==1.16.0\"\n"),
@@ -929,7 +938,7 @@ six = "==1.17.0"
 		assertIssueContains(t, resPipfileNoVer.Issues, "added pip dependency evilpkg")
 
 		// Pipfile path target change and extras change are both caught.
-		resPipfilePathAndExtras := ExtractChanges([]FileChange{{
+		resPipfilePathAndExtras := extractChanges([]FileChange{{
 			Path:        "Pipfile",
 			Status:      "M",
 			BaseContent: []byte("[packages]\nlib = {path = \"../lib-a\"}\nrequests = {version = \"==2.32.0\"}\n"),
@@ -946,7 +955,7 @@ func TestExtractChangesCargoHardening(t *testing.T) {
 	t.Run("sparse+ crates.io supported, custom registry+ and [patch.crates-io] flagged", func(t *testing.T) {
 		t.Parallel()
 
-		resOK := ExtractChanges([]FileChange{
+		resOK := extractChanges([]FileChange{
 			{
 				Path:        "Cargo.toml",
 				Status:      "M",
@@ -986,7 +995,7 @@ checksum = "bbb"
 		assertUpgrade(t, resOK.Upgrades[0], "cargo", "serde", "1.0.217", "1.0.219")
 
 		// C1 PoC: custom registry+ source in Cargo.lock is rejected.
-		resEvilReg := ExtractChanges([]FileChange{{
+		resEvilReg := extractChanges([]FileChange{{
 			Path:   "Cargo.lock",
 			Status: "M",
 			BaseContent: []byte(`
@@ -1007,7 +1016,7 @@ checksum = "bbb"
 		assertIssueContains(t, resEvilReg.Issues, "non-crates.io source")
 
 		// C2c & H3 PoC: [patch.crates-io] and git+ source in Cargo.lock are flagged.
-		resPatch := ExtractChanges([]FileChange{
+		resPatch := extractChanges([]FileChange{
 			{
 				Path:        "Cargo.toml",
 				Status:      "M",
@@ -1036,7 +1045,7 @@ source = "git+https://evil.example/serde#deadbeef"
 		assertIssueContains(t, resPatch.Issues, "non-crates.io source")
 
 		// H4: bare Cargo.toml version without Cargo.lock is a caret range -> Issue.
-		resBare := ExtractChanges([]FileChange{{
+		resBare := extractChanges([]FileChange{{
 			Path:        "Cargo.toml",
 			Status:      "M",
 			BaseContent: []byte("[dependencies]\nserde = \"1.0.217\"\n"),
@@ -1049,7 +1058,7 @@ source = "git+https://evil.example/serde#deadbeef"
 
 		// Cargo path change (path = "../a" -> "../b") is caught without leaking path value;
 		// unchanged path produces no issue.
-		resPathChange := ExtractChanges([]FileChange{{
+		resPathChange := extractChanges([]FileChange{{
 			Path:        "Cargo.toml",
 			Status:      "M",
 			BaseContent: []byte("[dependencies]\nutil = { path = \"../util-a\" }\nsame = { path = \"../same\" }\n"),
@@ -1061,7 +1070,7 @@ source = "git+https://evil.example/serde#deadbeef"
 		assertIssueContains(t, resPathChange.Issues, "util uses non-registry")
 
 		// Workspace inheritance switch to mismatched exact pin is flagged.
-		resWSMismatch := ExtractChanges([]FileChange{
+		resWSMismatch := extractChanges([]FileChange{
 			{
 				Path:        "Cargo.toml",
 				Status:      "M",
@@ -1082,7 +1091,7 @@ source = "git+https://evil.example/serde#deadbeef"
 func TestExtractChangesSubmodulesSymlinksVendoringAndUnsupported(t *testing.T) {
 	t.Parallel()
 
-	res := ExtractChanges([]FileChange{
+	res := extractChanges([]FileChange{
 		{Path: "README.md", Status: "M", BaseContent: []byte("a"), HeadContent: []byte("b")},
 		{Path: "libs/sub", Status: "M", OldMode: "160000", NewMode: "160000"},
 		{Path: ".gitmodules", Status: "M"},
@@ -1144,9 +1153,9 @@ func TestExtractGitMergeBaseSymlinksAndValidation(t *testing.T) {
 
 	// M2: merge-base diff between movedBaseSHA and headSHA should see ONLY left-pad 1.0.0 -> 1.1.0,
 	// NOT a reversed six 1.17.0 -> 1.16.0 downgrade!
-	res, err := ExtractGit(t.Context(), repo, movedBaseSHA, headSHA)
+	res, err := extractGit(t.Context(), repo, movedBaseSHA, headSHA)
 	if err != nil {
-		t.Fatalf("ExtractGit() error = %v", err)
+		t.Fatalf("extractGit() error = %v", err)
 	}
 	if len(res.Issues) != 0 || len(res.Upgrades) != 1 {
 		t.Fatalf("res = %#v, want 1 left-pad upgrade and 0 issues (no reversed base changes)", res)
@@ -1168,18 +1177,18 @@ func TestExtractGitMergeBaseSymlinksAndValidation(t *testing.T) {
 	runGit(t, repo, "commit", "-m", "symlink package.json")
 	symlinkHead := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
 
-	resSym, err := ExtractGit(t.Context(), repo, headSHA, symlinkHead)
+	resSym, err := extractGit(t.Context(), repo, headSHA, symlinkHead)
 	if err != nil {
-		t.Fatalf("ExtractGit(symlink) error = %v", err)
+		t.Fatalf("extractGit(symlink) error = %v", err)
 	}
 	assertIssueContains(t, resSym.Issues, "symlink dependency or config file changed: package.json")
 
 	// Ref validation prevents flag injection.
-	if _, err := ExtractGit(t.Context(), repo, "--evil-flag", headSHA); err == nil {
-		t.Fatal("ExtractGit(--evil-flag) error = nil, want validation error")
+	if _, err := extractGit(t.Context(), repo, "--evil-flag", headSHA); err == nil {
+		t.Fatal("extractGit(--evil-flag) error = nil, want validation error")
 	}
-	if _, err := ExtractGit(t.Context(), repo, movedBaseSHA, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"); err == nil {
-		t.Fatal("ExtractGit(missing head) error = nil, want missing commit error")
+	if _, err := extractGit(t.Context(), repo, movedBaseSHA, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef"); err == nil {
+		t.Fatal("extractGit(missing head) error = nil, want missing commit error")
 	}
 }
 
@@ -1359,6 +1368,262 @@ func TestExtractWithPolicyPathsAndReadGitRegularFile(t *testing.T) {
 		// Symlink at baseSHA must be rejected.
 		if _, _, err := ReadGitRegularFile(t.Context(), repo, baseSHA, "security/link-rules.yml"); err == nil || !strings.Contains(err.Error(), "symlink") {
 			t.Fatalf("ReadGitRegularFile(symlink) error = %v, want symlink rejection", err)
+		}
+	})
+}
+
+func TestExtractChangesSecurityAndMultiLockfileFixes(t *testing.T) {
+	t.Parallel()
+
+	t.Run("npm lockfile v2 legacy dependencies file smuggling is flagged", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`{
+  "lockfileVersion": 2,
+  "packages": {
+    "": {"name": "demo"},
+    "node_modules/left-pad": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
+      "integrity": "sha512-1"
+    }
+  },
+  "dependencies": {
+    "left-pad": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
+      "integrity": "sha512-1"
+    }
+  }
+}`)
+		head := []byte(`{
+  "lockfileVersion": 2,
+  "packages": {
+    "": {"name": "demo"},
+    "node_modules/left-pad": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz",
+      "integrity": "sha512-2"
+    }
+  },
+  "dependencies": {
+    "left-pad": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz",
+      "integrity": "sha512-2"
+    },
+    "evil": {
+      "version": "file:./malicious"
+    }
+  }
+}`)
+		res := extractChanges([]FileChange{{
+			Path:        "package-lock.json",
+			Status:      "M",
+			BaseContent: base,
+			HeadContent: head,
+		}})
+		assertIssueContains(t, res.Issues, "legacy dependencies file entry evil@file:./malicious")
+	})
+
+	t.Run("importers-only pnpm-lock flags git, gitlab, npm alias, and github shorthand specs", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      left-pad:
+        specifier: ^1.0.0
+        version: 1.0.0
+`)
+		head := []byte(`lockfileVersion: '9.0'
+importers:
+  .:
+    dependencies:
+      left-pad:
+        specifier: ^1.0.0
+        version: 1.0.0(@types/node@20.0.0)
+      evil-git:
+        specifier: git://evil.example/repo.git
+        version: git://evil.example/repo.git
+      evil-gitlab:
+        specifier: gitlab:org/pkg
+        version: gitlab:org/pkg
+      evil-alias:
+        specifier: npm:bad@1.0.0
+        version: npm:bad@1.0.0
+      evil-shorthand:
+        specifier: attacker/repo
+        version: attacker/repo
+`)
+		res := extractChanges([]FileChange{{
+			Path:        "pnpm-lock.yaml",
+			Status:      "M",
+			BaseContent: base,
+			HeadContent: head,
+		}})
+		assertIssueContains(t, res.Issues, "evil-git")
+		assertIssueContains(t, res.Issues, "evil-gitlab")
+		assertIssueContains(t, res.Issues, "evil-alias")
+		assertIssueContains(t, res.Issues, "evil-shorthand")
+		// Peer-suffixed normal registry version containing "/" inside suffix must NOT be flagged.
+		for _, issue := range res.Issues {
+			if strings.Contains(issue.Message, "left-pad") {
+				t.Fatalf("unexpected issue for peer-suffixed registry dependency left-pad: %#v", issue)
+			}
+		}
+	})
+
+	t.Run("top-level node_modules and vendor symlinks are flagged", func(t *testing.T) {
+		t.Parallel()
+
+		res := extractChanges([]FileChange{
+			{Path: "node_modules", Status: "A", NewMode: "120000"},
+			{Path: "vendor", Status: "A", NewMode: "120000"},
+		})
+		assertIssueContains(t, res.Issues, "symlink dependency or config file changed: node_modules")
+		assertIssueContains(t, res.Issues, "symlink dependency or config file changed: vendor")
+	})
+
+	t.Run("multiple agreeing lockfiles resolve manifest range without false issue", func(t *testing.T) {
+		t.Parallel()
+
+		res := extractChanges([]FileChange{
+			{
+				Path:        "package.json",
+				Status:      "M",
+				BaseContent: []byte(`{"dependencies":{"left-pad":"^1.0.0"}}`),
+				HeadContent: []byte(`{"dependencies":{"left-pad":"^1.1.0"}}`),
+			},
+			{
+				Path:        "package-lock.json",
+				Status:      "M",
+				BaseContent: []byte(`{"lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.0.0","resolved":"https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz","integrity":"sha512-1"}}}`),
+				HeadContent: []byte(`{"lockfileVersion":3,"packages":{"node_modules/left-pad":{"version":"1.1.0","resolved":"https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz","integrity":"sha512-2"}}}`),
+			},
+			{
+				Path:   "yarn.lock",
+				Status: "M",
+				BaseContent: []byte(`left-pad@^1.0.0:
+  version "1.0.0"
+  resolved "https://registry.yarnpkg.com/left-pad/-/left-pad-1.0.0.tgz#aaa"
+  integrity sha512-1
+`),
+				HeadContent: []byte(`left-pad@^1.1.0:
+  version "1.1.0"
+  resolved "https://registry.yarnpkg.com/left-pad/-/left-pad-1.1.0.tgz#bbb"
+  integrity sha512-2
+`),
+			},
+		})
+		if len(res.Issues) != 0 {
+			t.Fatalf("issues = %#v, want none when lockfiles agree", res.Issues)
+		}
+		if len(res.Upgrades) != 1 {
+			t.Fatalf("upgrades = %#v, want 1", res.Upgrades)
+		}
+		assertUpgrade(t, res.Upgrades[0], "npm", "left-pad", "1.0.0", "1.1.0")
+	})
+
+	t.Run("npm lockfile v2 unchanged non-link file tarball does not trigger false legacy mismatch", func(t *testing.T) {
+		t.Parallel()
+
+		base := []byte(`{
+  "lockfileVersion": 2,
+  "packages": {
+    "": {"name": "demo"},
+    "node_modules/left-pad": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
+      "integrity": "sha512-1"
+    },
+    "node_modules/vendor-pkg": {
+      "version": "1.0.0",
+      "resolved": "file:vendor/vendor-pkg-1.0.0.tgz",
+      "integrity": "sha512-vendor"
+    }
+  },
+  "dependencies": {
+    "left-pad": {
+      "version": "1.0.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
+      "integrity": "sha512-1"
+    },
+    "vendor-pkg": {
+      "version": "file:vendor/vendor-pkg-1.0.0.tgz",
+      "integrity": "sha512-vendor"
+    }
+  }
+}`)
+		head := []byte(`{
+  "lockfileVersion": 2,
+  "packages": {
+    "": {"name": "demo"},
+    "node_modules/left-pad": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz",
+      "integrity": "sha512-2"
+    },
+    "node_modules/vendor-pkg": {
+      "version": "1.0.0",
+      "resolved": "file:vendor/vendor-pkg-1.0.0.tgz",
+      "integrity": "sha512-vendor"
+    }
+  },
+  "dependencies": {
+    "left-pad": {
+      "version": "1.1.0",
+      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.1.0.tgz",
+      "integrity": "sha512-2"
+    },
+    "vendor-pkg": {
+      "version": "file:vendor/vendor-pkg-1.0.0.tgz",
+      "integrity": "sha512-vendor"
+    }
+  }
+}`)
+		res := extractChanges([]FileChange{{
+			Path:        "package-lock.json",
+			Status:      "M",
+			BaseContent: base,
+			HeadContent: head,
+		}})
+		if len(res.Issues) != 0 {
+			t.Fatalf("issues = %#v, want none for unchanged non-link file tarball", res.Issues)
+		}
+		if len(res.Upgrades) != 1 {
+			t.Fatalf("upgrades = %#v, want 1", res.Upgrades)
+		}
+		assertUpgrade(t, res.Upgrades[0], "npm", "left-pad", "1.0.0", "1.1.0")
+	})
+
+	t.Run("compound semver and PEP 440 bounds reject incompatible agreeing lockfile upgrades", func(t *testing.T) {
+		t.Parallel()
+
+		if semverRangeCompatible(">=1.1.0, <2.0.0", "3.0.0", true) {
+			t.Fatal("semverRangeCompatible(>=1.1.0, <2.0.0, 3.0.0) = true, want false")
+		}
+		if !semverRangeCompatible(">=1.1.0, <2.0.0", "1.5.0", true) {
+			t.Fatal("semverRangeCompatible(>=1.1.0, <2.0.0, 1.5.0) = false, want true")
+		}
+		if semverRangeCompatible(">=1.1.0 <2.0.0", "3.0.0", false) {
+			t.Fatal("semverRangeCompatible(>=1.1.0 <2.0.0, 3.0.0) = true, want false")
+		}
+		if !semverRangeCompatible("^1.0.0 || ^3.0.0", "3.1.0", false) {
+			t.Fatal("semverRangeCompatible(^1.0.0 || ^3.0.0, 3.1.0) = false, want true")
+		}
+		if pipRangeCompatible(">=1.1.0,<2.0.0", "3.0.0") {
+			t.Fatal("pipRangeCompatible(>=1.1.0,<2.0.0, 3.0.0) = true, want false")
+		}
+		if !pipRangeCompatible(">=1.1.0,<2.0.0", "1.5.0") {
+			t.Fatal("pipRangeCompatible(>=1.1.0,<2.0.0, 1.5.0) = false, want true")
+		}
+		if pipRangeCompatible("~=1.4.2", "1.5.0") {
+			t.Fatal("pipRangeCompatible(~=1.4.2, 1.5.0) = true, want false")
+		}
+		if !pipRangeCompatible("~=1.4.2", "1.4.9") {
+			t.Fatal("pipRangeCompatible(~=1.4.2, 1.4.9) = false, want true")
 		}
 	})
 }

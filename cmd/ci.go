@@ -151,7 +151,7 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 	}
 
 	event := readGitHubPullRequestEvent(options.getEnv)
-	prNumber := pullRequestNumberFromEvent(event)
+	prNumber := pullRequestNumberFromEvent(event, options.getEnv("GITHUB_EVENT_NAME"))
 
 	plan, status, ok, err := resolveDependencyPlan(ctx, options, event, prNumber)
 	if err != nil {
@@ -173,11 +173,11 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 
 	if err := validateFailOn(options.failOn); err != nil {
 		cleanupStaleCIOutputs(paths, true)
-		var firstUpgrade dependencyUpgrade
-		if len(plan.Upgrades) > 0 {
-			firstUpgrade = plan.Upgrades[0]
+		var singleUpgrade dependencyUpgrade
+		if len(plan.Upgrades) == 1 {
+			singleUpgrade = plan.Upgrades[0]
 		}
-		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, firstUpgrade), paths, options.getEnv, true, options.planOnly)
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, singleUpgrade), paths, options.getEnv, true, options.planOnly)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -212,11 +212,11 @@ func runGitHubCI(ctx context.Context, options githubCIOptions) error {
 
 	trustedRulesPath, rulesCleanup, err := resolveTrustedCIRules(ctx, options, &plan)
 	if err != nil {
-		var firstUpgrade dependencyUpgrade
-		if len(plan.Upgrades) > 0 {
-			firstUpgrade = plan.Upgrades[0]
+		var singleUpgrade dependencyUpgrade
+		if len(plan.Upgrades) == 1 {
+			singleUpgrade = plan.Upgrades[0]
 		}
-		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, firstUpgrade), paths, options.getEnv, true, false)
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, singleUpgrade), paths, options.getEnv, true, false)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
@@ -266,7 +266,6 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 		reportPath:       paths.reportPath,
 		summaryPath:      paths.summaryPath,
 		evidencePath:     paths.evidencePath,
-		failOn:           options.failOn,
 		denyMounts:       true,
 	}
 
@@ -282,7 +281,7 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 		}
 	}
 
-	if err := writeRenderedCIOutputs(runReport, plan.Warnings, paths); err != nil {
+	if err := writeRenderedCIOutputs(runReport, plan.Removals, plan.Warnings, paths); err != nil {
 		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths, options.getEnv, true, false)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
@@ -295,37 +294,21 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 
 	exitCode, err := policyExitCode(runReport.OperatorRecommendation, runReport.ExitCode, options.failOn)
 	if err != nil {
-		status := ciStatus{
-			Status:                 "ran",
-			OperatorRecommendation: string(runReport.OperatorRecommendation),
-			Message:                err.Error(),
-			PRNumber:               prNumber,
-			DiscoverySource:        plan.Source,
-			Ecosystem:              upgrade.Ecosystem,
-			Package:                upgrade.Package,
-			CurrentVersion:         upgrade.CurrentVersion,
-			CandidateVersion:       upgrade.CandidateVersion,
-			Warnings:               plan.Warnings,
-			ReportPath:             paths.reportPath,
-			SummaryPath:            paths.summaryPath,
-			BuildSummaryPath:       paths.buildSummaryPath,
-			CommentPath:            paths.commentPath,
-			StatusPath:             paths.statusPath,
-			PolicyExitCode:         2,
-		}
-		finishErr := finishCIStatus(status, paths, options.getEnv, false, false)
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, upgrade), paths, options.getEnv, false, false)
 		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
-		return &exitError{
-			code: 2,
-			err:  err,
-		}
+		return &exitError{code: 2, err: err}
 	}
 
+	statusMessage := ""
+	if runReport.Diagnostic != nil {
+		statusMessage = strings.TrimSpace(runReport.Diagnostic.Summary)
+	}
 	status := ciStatus{
 		Status:                 "ran",
 		OperatorRecommendation: string(runReport.OperatorRecommendation),
+		Message:                statusMessage,
 		PRNumber:               prNumber,
 		DiscoverySource:        plan.Source,
 		Ecosystem:              upgrade.Ecosystem,
@@ -347,13 +330,15 @@ func runSingleUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPa
 	if exitCode == 0 {
 		return nil
 	}
+	if exitCode == 2 && statusMessage != "" {
+		return &exitError{code: exitCode, err: errors.New(statusMessage)}
+	}
 	return &exitError{code: exitCode}
 }
 
 type evaluatedUpgrade struct {
-	upgrade dependencyUpgrade
-	status  ciUpdateStatus
-	report  *report.Report
+	status ciUpdateStatus
+	report *report.Report
 }
 
 func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPaths, prNumber int, plan dependencyPlan) error {
@@ -384,7 +369,6 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 			reportPath:       reportPath,
 			summaryPath:      summaryPath,
 			evidencePath:     evidencePath,
-			failOn:           options.failOn,
 			denyMounts:       true,
 		}
 
@@ -393,7 +377,6 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 			rec := verdict.RecommendationRerun
 			overallRec = worstRecommendation(overallRec, rec)
 			evaluated = append(evaluated, evaluatedUpgrade{
-				upgrade: upgrade,
 				status: ciUpdateStatus{
 					Ecosystem:              upgrade.Ecosystem,
 					Package:                upgrade.Package,
@@ -411,9 +394,12 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 
 		reportCopy := runReport
 		overallRec = worstRecommendation(overallRec, runReport.OperatorRecommendation)
+		updateMessage := ""
+		if runReport.Diagnostic != nil {
+			updateMessage = strings.TrimSpace(runReport.Diagnostic.Summary)
+		}
 		evaluated = append(evaluated, evaluatedUpgrade{
-			upgrade: upgrade,
-			report:  &reportCopy,
+			report: &reportCopy,
 			status: ciUpdateStatus{
 				Ecosystem:              upgrade.Ecosystem,
 				Package:                upgrade.Package,
@@ -422,6 +408,7 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 				Status:                 "ran",
 				TechnicalVerdict:       string(runReport.TechnicalVerdict),
 				OperatorRecommendation: string(runReport.OperatorRecommendation),
+				Message:                updateMessage,
 				ReportPath:             reportPath,
 				SummaryPath:            summaryPath,
 				FindingCount:           len(runReport.Findings),
@@ -442,18 +429,8 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 	defaultExit := verdict.ExitCode(overallRec)
 	exitCode, err := policyExitCode(overallRec, defaultExit, options.failOn)
 	if err != nil {
-		status := ciStatus{
-			Status:                 "rerun",
-			OperatorRecommendation: string(verdict.RecommendationRerun),
-			Message:                err.Error(),
-			PRNumber:               prNumber,
-			DiscoverySource:        plan.Source,
-			Updates:                updates,
-			Issues:                 plan.Issues,
-			Warnings:               plan.Warnings,
-			PolicyExitCode:         2,
-		}
-		if finishErr := finishCIStatus(status, paths, options.getEnv, true, false); finishErr != nil {
+		finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, dependencyUpgrade{}), paths, options.getEnv, true, false)
+		if finishErr != nil {
 			err = errors.Join(err, finishErr)
 		}
 		return &exitError{code: 2, err: err}
@@ -463,14 +440,21 @@ func runMultiUpgradeCI(ctx context.Context, options githubCIOptions, paths ciPat
 	comment := renderMultiUpgradeMarkdown("## Limier Dependency Review", plan, evaluated, overallRec, exitCode)
 	summary := renderMultiUpgradeMarkdown("# Limier Summary", plan, evaluated, overallRec, exitCode)
 
-	if err := writeCommandOutput(paths.buildSummaryPath, buildSummary); err != nil {
-		return &exitError{code: 2, err: err}
-	}
-	if err := writeCommandOutput(paths.commentPath, comment); err != nil {
-		return &exitError{code: 2, err: err}
-	}
-	if err := writeCommandOutput(paths.summaryPath, summary); err != nil {
-		return &exitError{code: 2, err: err}
+	for _, writeTarget := range []struct {
+		path    string
+		content string
+	}{
+		{path: paths.buildSummaryPath, content: buildSummary},
+		{path: paths.commentPath, content: comment},
+		{path: paths.summaryPath, content: summary},
+	} {
+		if err := writeCommandOutput(writeTarget.path, writeTarget.content); err != nil {
+			finishErr := finishCIStatus(ciErrorStatus(err, paths, prNumber, dependencyUpgrade{}), paths, options.getEnv, true, false)
+			if finishErr != nil {
+				err = errors.Join(err, finishErr)
+			}
+			return &exitError{code: 2, err: err}
+		}
 	}
 
 	status := ciStatus{
@@ -1120,12 +1104,20 @@ func renderMultiUpgradeMarkdown(title string, plan dependencyPlan, evaluated []e
 			continue
 		}
 		header := fmt.Sprintf("- **%s `%s` (`%s` -> `%s`)**: `%s`",
-			item.status.Ecosystem, item.status.Package, item.status.CurrentVersion, item.status.CandidateVersion, item.status.OperatorRecommendation)
+			report.SanitizeMarkdownLine(item.status.Ecosystem),
+			report.SanitizeMarkdownLine(item.status.Package),
+			report.SanitizeMarkdownLine(item.status.CurrentVersion),
+			report.SanitizeMarkdownLine(item.status.CandidateVersion),
+			report.SanitizeMarkdownLine(item.status.OperatorRecommendation),
+		)
 		if item.status.Message != "" {
-			header += " — " + item.status.Message
+			header += " — " + report.SanitizeMarkdownLine(item.status.Message)
 		}
 		detailLines = append(detailLines, header)
 		if item.report != nil {
+			if item.report.Diagnostic != nil && strings.TrimSpace(item.report.Diagnostic.SuggestedAction) != "" {
+				detailLines = append(detailLines, "  - Suggested action: "+report.SanitizeMarkdownLine(strings.TrimSpace(item.report.Diagnostic.SuggestedAction)))
+			}
 			limit := len(item.report.Findings)
 			if limit > 3 {
 				limit = 3
@@ -1134,7 +1126,7 @@ func renderMultiUpgradeMarkdown(title string, plan dependencyPlan, evaluated []e
 				detailLines = append(detailLines, "  - "+report.DisplayFinding(f))
 			}
 			if len(item.report.Findings) > limit {
-				detailLines = append(detailLines, fmt.Sprintf("  - %d more finding(s) in `%s`.", len(item.report.Findings)-limit, item.status.ReportPath))
+				detailLines = append(detailLines, fmt.Sprintf("  - %d more finding(s) in `%s`.", len(item.report.Findings)-limit, report.SanitizeMarkdownLine(item.status.ReportPath)))
 			}
 			for _, hit := range item.report.RuleHits {
 				detailLines = append(detailLines, "  "+hit.FormatLine())
@@ -1149,26 +1141,16 @@ func renderMultiUpgradeMarkdown(title string, plan dependencyPlan, evaluated []e
 	if len(plan.Issues) > 0 {
 		lines = append(lines, "", "### Manual Review Items", "")
 		for _, issue := range plan.Issues {
-			lines = append(lines, "- "+issue)
+			lines = append(lines, "- "+report.SanitizeMarkdownLine(issue))
 		}
 	}
 
 	if len(plan.Removals) > 0 {
-		lines = append(lines, "", "### Removed Dependencies", "")
-		for _, r := range plan.Removals {
-			if r.Version != "" {
-				lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`, `%s`)", r.Ecosystem, r.Package, r.Version, r.File))
-			} else {
-				lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`)", r.Ecosystem, r.Package, r.File))
-			}
-		}
+		lines = append(lines, "", strings.TrimRight(formatRemovalsMarkdown(plan.Removals), "\n"))
 	}
 
 	if len(plan.Warnings) > 0 {
-		lines = append(lines, "", "### Warnings", "")
-		for _, w := range plan.Warnings {
-			lines = append(lines, "- "+w)
-		}
+		lines = append(lines, "", strings.TrimRight(formatWarningsMarkdown(plan.Warnings), "\n"))
 	}
 
 	lines = append(lines, "")
@@ -1208,7 +1190,7 @@ func dependencyNames(value string) []string {
 	return names
 }
 
-func writeRenderedCIOutputs(runReport report.Report, warnings []string, paths ciPaths) error {
+func writeRenderedCIOutputs(runReport report.Report, removals []depdiff.Removal, warnings []string, paths ciPaths) error {
 	buildSummary, err := render.Render(runReport, render.FormatBuildSummary)
 	if err != nil {
 		return fmt.Errorf("render build summary: %w", err)
@@ -1217,10 +1199,23 @@ func writeRenderedCIOutputs(runReport report.Report, warnings []string, paths ci
 	if err != nil {
 		return fmt.Errorf("render GitHub comment: %w", err)
 	}
+	var extraBlocks []string
+	if len(removals) > 0 {
+		extraBlocks = append(extraBlocks, formatRemovalsMarkdown(removals))
+	}
 	if len(warnings) > 0 {
-		block := formatWarningsMarkdown(warnings)
-		buildSummary = strings.TrimRight(buildSummary, "\n") + "\n\n" + block
-		comment = strings.TrimRight(comment, "\n") + "\n\n" + block
+		extraBlocks = append(extraBlocks, formatWarningsMarkdown(warnings))
+	}
+	if len(extraBlocks) > 0 {
+		extra := strings.Join(extraBlocks, "\n")
+		buildSummary = strings.TrimRight(buildSummary, "\n") + "\n\n" + extra
+		comment = strings.TrimRight(comment, "\n") + "\n\n" + extra
+		if existingSummary, readErr := os.ReadFile(paths.summaryPath); readErr == nil {
+			updatedSummary := strings.TrimRight(string(existingSummary), "\n") + "\n\n" + extra
+			if err := writeCommandOutput(paths.summaryPath, updatedSummary); err != nil {
+				return err
+			}
+		}
 	}
 	if err := writeCommandOutput(paths.buildSummaryPath, buildSummary); err != nil {
 		return err
@@ -1231,11 +1226,29 @@ func writeRenderedCIOutputs(runReport report.Report, warnings []string, paths ci
 	return nil
 }
 
+func formatRemovalsMarkdown(removals []depdiff.Removal) string {
+	var lines []string
+	lines = append(lines, "### Removed Dependencies", "")
+	for _, r := range removals {
+		eco := report.SanitizeMarkdownLine(r.Ecosystem)
+		pkg := report.SanitizeMarkdownLine(r.Package)
+		file := report.SanitizeMarkdownLine(r.File)
+		if r.Version != "" {
+			ver := report.SanitizeMarkdownLine(r.Version)
+			lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`, `%s`)", eco, pkg, ver, file))
+		} else {
+			lines = append(lines, fmt.Sprintf("- `%s` `%s` (`%s`)", eco, pkg, file))
+		}
+	}
+	lines = append(lines, "")
+	return strings.Join(lines, "\n")
+}
+
 func formatWarningsMarkdown(warnings []string) string {
 	var lines []string
 	lines = append(lines, "### Warnings", "")
 	for _, w := range warnings {
-		lines = append(lines, "- "+w)
+		lines = append(lines, "- "+report.SanitizeMarkdownLine(w))
 	}
 	lines = append(lines, "")
 	return strings.Join(lines, "\n")
@@ -1292,22 +1305,19 @@ func finishCIStatus(status ciStatus, paths ciPaths, getenv func(string) string, 
 func skippedMarkdown(status ciStatus) string {
 	var lines []string
 	lines = append(lines, "# Limier Build Summary", "")
-	lines = append(lines, fmt.Sprintf("- Status: `%s`", status.Status))
-	lines = append(lines, fmt.Sprintf("- Operator recommendation: `%s`", status.OperatorRecommendation))
+	lines = append(lines, fmt.Sprintf("- Status: `%s`", report.SanitizeMarkdownLine(status.Status)))
+	lines = append(lines, fmt.Sprintf("- Operator recommendation: `%s`", report.SanitizeMarkdownLine(status.OperatorRecommendation)))
 	if strings.TrimSpace(status.Message) != "" {
-		lines = append(lines, fmt.Sprintf("- Why: %s", status.Message))
+		lines = append(lines, fmt.Sprintf("- Why: %s", report.SanitizeMarkdownLine(status.Message)))
 	}
 	if len(status.Issues) > 0 {
 		lines = append(lines, "", "### Manual Review Items", "")
 		for _, issue := range status.Issues {
-			lines = append(lines, "- "+issue)
+			lines = append(lines, "- "+report.SanitizeMarkdownLine(issue))
 		}
 	}
 	if len(status.Warnings) > 0 {
-		lines = append(lines, "", "### Warnings", "")
-		for _, w := range status.Warnings {
-			lines = append(lines, "- "+w)
-		}
+		lines = append(lines, "", strings.TrimRight(formatWarningsMarkdown(status.Warnings), "\n"))
 	}
 	lines = append(lines, "")
 	return strings.Join(lines, "\n")
@@ -1383,11 +1393,15 @@ func writeGitHubStepOutputs(status ciStatus, getenv func(string) string, emitNee
 	return file.Close()
 }
 
-func pullRequestNumberFromEvent(event githubPullRequestEvent) int {
+func pullRequestNumberFromEvent(event githubPullRequestEvent, eventName string) int {
 	if event.PullRequest.Number != 0 {
 		return event.PullRequest.Number
 	}
-	return event.Number
+	normalized := strings.ToLower(strings.TrimSpace(eventName))
+	if normalized == "pull_request" || normalized == "pull_request_target" {
+		return event.Number
+	}
+	return 0
 }
 
 type githubPullRequestEvent struct {

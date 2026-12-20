@@ -59,7 +59,6 @@ type StepContext struct {
 	Name                string
 	ContainerCgroupPath string
 	Workdir             string
-	KeepAlive           bool
 }
 
 type Factory interface {

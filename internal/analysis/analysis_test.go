@@ -230,6 +230,8 @@ func TestDefaultRulesAvoidFalsePositivesAndCatchShellVariants(t *testing.T) {
 		{step: "install", command: "echo ok | sha256sum"},
 		{step: "install", command: "node libcurl-check.js"},
 		{step: "curl integration test", command: "node index.js"},
+		{step: "ci: curl check", command: "node index.js"},
+		{step: `ci: "wget" | sh`, command: "node index.js"},
 		{step: "build", command: "cc -I/src/curl/lib/easy.c -o out"},
 		{step: "build", command: "cc -I /usr/include/curl -c foo.c"},
 		{step: "build", command: "cc curl.c -o curl.o"},
@@ -778,4 +780,34 @@ func requireFinding(t *testing.T, findings []report.Finding, kind string) report
 
 	t.Fatalf("finding kind %q not found in %#v", kind, findings)
 	return report.Finding{}
+}
+
+func TestEvaluateMixedProtocolDNSAndOutsideWriteEmptyAccess(t *testing.T) {
+	t.Parallel()
+
+	ruleSet, err := rules.Load("../../rules/default.yml")
+	if err != nil {
+		t.Fatalf("rules.Load() error = %v", err)
+	}
+
+	res := Evaluate(
+		sideWithOutputsAndEvents("ok", "", nil),
+		sideWithOutputsAndEvents("ok", "", []collector.Event{
+			networkEvent("exercise", "udp", "1.1.1.1", 53, collector.NetworkScopeDNS, "node"),
+			networkEvent("exercise", "tcp", "8.8.8.8", 53, collector.NetworkScopeDNS, "node"),
+			fileEvent("exercise", "/opt/dropper.sh", "", collector.FileScopeOutsideWorkspaceWrite, "node"),
+		}),
+		0,
+		ruleSet,
+	)
+
+	dnsFinding := requireFinding(t, res.Findings, "new_network_connect")
+	if dnsFinding.CandidateValue != "tcp 8.8.8.8:53, udp 1.1.1.1:53" {
+		t.Fatalf("mixed DNS CandidateValue = %q, want per-endpoint protocols", dnsFinding.CandidateValue)
+	}
+
+	writeFinding := requireFinding(t, res.Findings, "new_file_write_outside_workspace")
+	if writeFinding.Access != collector.FileAccessWrite {
+		t.Fatalf("outside_workspace_write empty access defaulted to %q, want %q", writeFinding.Access, collector.FileAccessWrite)
+	}
 }

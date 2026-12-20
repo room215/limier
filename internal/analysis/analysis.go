@@ -178,11 +178,6 @@ func compareRuns(baseline report.Run, candidate report.Run, expectedExitCode int
 		})
 	}
 
-	maxSteps := len(baseline.Steps)
-	if len(candidate.Steps) > maxSteps {
-		maxSteps = len(candidate.Steps)
-	}
-
 	if len(baseline.Steps) != len(candidate.Steps) {
 		findings = append(findings, report.Finding{
 			ID:             nextFindingID(len(findings)),
@@ -193,10 +188,8 @@ func compareRuns(baseline report.Run, candidate report.Run, expectedExitCode int
 		})
 	}
 
-	for index := 0; index < maxSteps; index++ {
-		if index >= len(baseline.Steps) || index >= len(candidate.Steps) {
-			continue
-		}
+	sharedSteps := min(len(baseline.Steps), len(candidate.Steps))
+	for index := 0; index < sharedSteps; index++ {
 
 		baselineStep := baseline.Steps[index]
 		candidateStep := candidate.Steps[index]
@@ -624,11 +617,20 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 
 		candidateValue := target
 		if len(addresses) > 0 {
-			endpoints := make([]string, 0, len(addresses))
-			for _, addr := range addresses {
-				endpoints = append(endpoints, fmt.Sprintf("%s %s", protoLabel, formatHostPort(addr, key.Port)))
+			endpointSet := map[string]struct{}{}
+			for conn := range obs.Connections {
+				if conn.Address == "" {
+					continue
+				}
+				p := conn.Protocol
+				if p == "" {
+					p = protoLabel
+				}
+				endpointSet[fmt.Sprintf("%s %s", p, formatHostPort(conn.Address, key.Port))] = struct{}{}
 			}
-			candidateValue = summarizeValues(endpoints, 3)
+			if len(endpointSet) > 0 {
+				candidateValue = summarizeValues(sortedMapKeys(endpointSet), 3)
+			}
 		}
 
 		primaryProtocol := protoLabel
@@ -642,13 +644,6 @@ func compareNetworkEvents(baseline report.Run, candidate report.Run, existingFin
 				primaryAddress = rep.Address
 			}
 			primaryProcess = rep.Process
-		} else {
-			if primaryAddress == "" && len(addresses) > 0 {
-				primaryAddress = addresses[0]
-			}
-			if len(processes) > 0 {
-				primaryProcess = processes[0]
-			}
 		}
 
 		findings = append(findings, report.Finding{
@@ -719,7 +714,7 @@ func normalizeFileEvent(event collector.Event) (fileEventKey, string, bool) {
 
 	if scope == "" || access == "" {
 		var flags uint64
-		if access == collector.FileAccessWrite {
+		if access == collector.FileAccessWrite || (access == "" && (scope == collector.FileScopeOutsideWorkspaceWrite || scope == collector.FileScopeSystemPersistence)) {
 			flags = collector.LinuxOpenWriteFlags
 		}
 		classifiedPath, classifiedAccess, classifiedScope, ok := collector.ClassifyFileAccess(cleanPath, flags, "")
@@ -728,7 +723,11 @@ func normalizeFileEvent(event collector.Event) (fileEventKey, string, bool) {
 				return fileEventKey{}, "", false
 			}
 			if access == "" {
-				access = collector.FileAccessRead
+				if flags != 0 {
+					access = collector.FileAccessWrite
+				} else {
+					access = collector.FileAccessRead
+				}
 			}
 		} else {
 			cleanPath = classifiedPath

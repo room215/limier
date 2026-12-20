@@ -89,9 +89,6 @@ func (p probeConfig) effectiveSecOpenMode() secOpenProbeMode {
 	if p.secOpenMode != secOpenNone {
 		return p.secOpenMode
 	}
-	if p.securityFileOpenPathExpr != "" {
-		return secOpenDpath
-	}
 	return secOpenNone
 }
 
@@ -165,32 +162,30 @@ type bpftraceSession struct {
 	stdoutDone  chan struct{}
 	readyCh     chan struct{}
 
-	mu                    sync.Mutex
-	readyOnce             sync.Once
-	readyWall             time.Time
-	readyNsecs            int64
-	hasReadyTS            bool
-	capturing             bool
-	stepShellStarted      bool
-	activeStep            string
-	stepEvents            []Event
-	legacyExecIndices     map[int]struct{}
-	pendingExecByKey      map[execAttemptKey]*pendingExec
-	pendingExecKeysByPid  map[uint64][]execAttemptKey
-	earlyExecOKByKey      map[execAttemptKey]int64
-	earlyExecFailByKey    map[execAttemptKey]struct{}
-	lastPendingExecKey    execAttemptKey
-	hasLastPendingExec    bool
-	lastAppendedExecEvent bool
-	pendingFileByTask     map[uint64]*pendingFileEvent
-	resolvedFileKeys      map[fileSeqKey]struct{}
-	unmatchedLines        []string
-	syncToken             string
-	syncCh                chan struct{}
-	stepSynced            bool
-	stdoutErr             error
-	waitErr               error
-	closed                bool
+	mu                   sync.Mutex
+	readyOnce            sync.Once
+	readyWall            time.Time
+	readyNsecs           int64
+	hasReadyTS           bool
+	capturing            bool
+	stepShellStarted     bool
+	activeStep           string
+	stepEvents           []Event
+	pendingExecByKey     map[execAttemptKey]*pendingExec
+	pendingExecKeysByPid map[uint64][]execAttemptKey
+	earlyExecOKByKey     map[execAttemptKey]struct{}
+	earlyExecFailByKey   map[execAttemptKey]struct{}
+	lastPendingExecKey   execAttemptKey
+	hasLastPendingExec   bool
+	pendingFileByTask    map[uint64]*pendingFileEvent
+	resolvedFileKeys     map[fileSeqKey]struct{}
+	unmatchedLines       []string
+	syncToken            string
+	syncCh               chan struct{}
+	stepSynced           bool
+	stdoutErr            error
+	waitErr              error
+	closed               bool
 }
 
 type bpftraceStepCapture struct {
@@ -466,6 +461,7 @@ func (c *bpftraceStepCapture) Finish(ctx context.Context) ([]Event, error) {
 			case <-ctx.Done():
 			}
 			events, stdoutErr := c.session.finishStep()
+			c.session.removeScriptOnce()
 			if c.collector != nil {
 				c.collector.clearSession(c.session)
 			}
@@ -523,14 +519,12 @@ func (s *bpftraceSession) beginStep(stepName string) {
 	s.stepShellStarted = false
 	s.activeStep = stepName
 	s.stepEvents = nil
-	s.legacyExecIndices = map[int]struct{}{}
 	s.pendingExecByKey = map[execAttemptKey]*pendingExec{}
 	s.pendingExecKeysByPid = map[uint64][]execAttemptKey{}
-	s.earlyExecOKByKey = map[execAttemptKey]int64{}
+	s.earlyExecOKByKey = map[execAttemptKey]struct{}{}
 	s.earlyExecFailByKey = map[execAttemptKey]struct{}{}
 	s.lastPendingExecKey = execAttemptKey{}
 	s.hasLastPendingExec = false
-	s.lastAppendedExecEvent = false
 	s.pendingFileByTask = map[uint64]*pendingFileEvent{}
 	s.resolvedFileKeys = map[fileSeqKey]struct{}{}
 	s.syncToken = ""
@@ -556,21 +550,11 @@ func (s *bpftraceSession) finishStep() ([]Event, error) {
 	s.earlyExecFailByKey = nil
 	s.lastPendingExecKey = execAttemptKey{}
 	s.hasLastPendingExec = false
-	s.lastAppendedExecEvent = false
 	s.pendingFileByTask = nil
 	s.resolvedFileKeys = nil
 
 	events := make([]Event, len(s.stepEvents))
 	copy(events, s.stepEvents)
-	for idx := range s.legacyExecIndices {
-		if idx >= 0 && idx < len(events) && events[idx].Kind == EventKindProcessExec {
-			events[idx].Command = strings.TrimRight(events[idx].Command, "\r\n")
-			if len(events[idx].Argv) > 0 {
-				events[idx].Argv[len(events[idx].Argv)-1] = strings.TrimRight(events[idx].Argv[len(events[idx].Argv)-1], "\r\n")
-			}
-		}
-	}
-	s.legacyExecIndices = nil
 	s.stepEvents = nil
 
 	stdoutErr := s.stdoutErr
@@ -612,6 +596,21 @@ func (s *bpftraceSession) waitUntilReady(ctx context.Context) error {
 	}
 }
 
+func (s *bpftraceSession) removeScriptOnce() {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	s.closed = true
+	scriptPath := s.scriptPath
+	s.mu.Unlock()
+
+	if scriptPath != "" {
+		_ = os.Remove(scriptPath)
+	}
+}
+
 func (s *bpftraceSession) stop(ctx context.Context) error {
 	s.mu.Lock()
 	if s.closed {
@@ -619,10 +618,13 @@ func (s *bpftraceSession) stop(ctx context.Context) error {
 		return nil
 	}
 	s.closed = true
+	scriptPath := s.scriptPath
 	s.mu.Unlock()
 
 	defer func() {
-		_ = os.Remove(s.scriptPath)
+		if scriptPath != "" {
+			_ = os.Remove(scriptPath)
+		}
 	}()
 
 	if s.cmd.Process == nil {
@@ -702,7 +704,6 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 		s.flushPendingFilesLocked()
 		s.capturing = false
 		s.hasLastPendingExec = false
-		s.lastAppendedExecEvent = false
 		s.mu.Unlock()
 	case strings.HasPrefix(line, s.eventPrefix):
 		// Splitting on the per-session random eventPrefix safely separates multi-CPU interleaved
@@ -726,19 +727,6 @@ func (s *bpftraceSession) handleStdoutLine(line string) {
 					addition = addition[:remaining]
 				}
 				pending.rawArgv += addition
-			}
-		} else if s.capturing && s.lastAppendedExecEvent && len(s.stepEvents) > 0 && s.stepEvents[len(s.stepEvents)-1].Kind == EventKindProcessExec {
-			last := &s.stepEvents[len(s.stepEvents)-1]
-			if len(last.Command) < bpftraceCommandLimit {
-				addition := "\n" + line
-				remaining := bpftraceCommandLimit - len(last.Command)
-				if len(addition) > remaining {
-					addition = addition[:remaining]
-				}
-				last.Command += addition
-				if len(last.Argv) > 0 {
-					last.Argv[len(last.Argv)-1] += addition
-				}
 			}
 		} else if strings.TrimSpace(line) != "" && len(s.unmatchedLines) < bpftraceUnmatchedLimit {
 			s.unmatchedLines = append(s.unmatchedLines, line)
@@ -784,56 +772,31 @@ func (s *bpftraceSession) handleEventSegment(segment string) {
 		}
 		s.mu.Unlock()
 	case "exec_ok":
-		nsecs, key, err := parseBpftraceExecStatus(rest)
+		key, err := parseBpftraceExecStatus(rest)
 		if err != nil {
 			s.recordStdoutErr(err)
 			return
 		}
 		s.mu.Lock()
 		if s.capturing {
-			s.lastAppendedExecEvent = false
-			s.confirmPendingExecLocked(key, nsecs)
+			s.confirmPendingExecLocked(key)
 		}
 		s.mu.Unlock()
 	case "exec_fail":
-		_, key, err := parseBpftraceExecStatus(rest)
+		key, err := parseBpftraceExecStatus(rest)
 		if err != nil {
 			s.recordStdoutErr(err)
 			return
 		}
 		s.mu.Lock()
 		if s.capturing {
-			s.lastAppendedExecEvent = false
 			s.dropPendingExecLocked(key)
-		}
-		s.mu.Unlock()
-	case "exec":
-		event, keep, err := parseBpftraceExecEvent(rest, s.argvMarker, hasReadyTS, readyWall, readyNsecs)
-		if err != nil {
-			s.recordStdoutErr(err)
-			return
-		}
-		if !keep {
-			return
-		}
-		s.mu.Lock()
-		if s.capturing {
-			s.hasLastPendingExec = false
-			committed := s.commitExecEventLocked(event)
-			s.lastAppendedExecEvent = committed
-			if committed {
-				if s.legacyExecIndices == nil {
-					s.legacyExecIndices = map[int]struct{}{}
-				}
-				s.legacyExecIndices[len(s.stepEvents)-1] = struct{}{}
-			}
 		}
 		s.mu.Unlock()
 	case "net":
 		s.mu.Lock()
 		if s.capturing {
 			s.hasLastPendingExec = false
-			s.lastAppendedExecEvent = false
 		}
 		s.mu.Unlock()
 		event, keep, err := parseBpftraceNetEvent(rest, hasReadyTS, readyWall, readyNsecs)
@@ -854,7 +817,6 @@ func (s *bpftraceSession) handleEventSegment(segment string) {
 		s.mu.Lock()
 		if s.capturing {
 			s.hasLastPendingExec = false
-			s.lastAppendedExecEvent = false
 		}
 		s.mu.Unlock()
 		event, keep, err := parseBpftraceFileEvent(rest, s.workdir, s.fieldMarker, hasReadyTS, readyWall, readyNsecs)
@@ -879,7 +841,6 @@ func (s *bpftraceSession) handleEventSegment(segment string) {
 		s.mu.Lock()
 		if s.capturing {
 			s.hasLastPendingExec = false
-			s.lastAppendedExecEvent = false
 		}
 		s.mu.Unlock()
 		nsecs, key, event, keep, err := parseBpftraceCorrelatedFileEvent(rest, s.workdir, s.fieldMarker, hasReadyTS, readyWall, readyNsecs)
@@ -899,7 +860,6 @@ func (s *bpftraceSession) handleEventSegment(segment string) {
 		s.mu.Lock()
 		if s.capturing {
 			s.hasLastPendingExec = false
-			s.lastAppendedExecEvent = false
 		}
 		s.mu.Unlock()
 		_, key, event, keep, err := parseBpftraceCorrelatedFileEvent(rest, s.workdir, s.fieldMarker, hasReadyTS, readyWall, readyNsecs)
@@ -933,7 +893,7 @@ func (s *bpftraceSession) ensurePendingMapsLocked() {
 		s.pendingExecKeysByPid = map[uint64][]execAttemptKey{}
 	}
 	if s.earlyExecOKByKey == nil {
-		s.earlyExecOKByKey = map[execAttemptKey]int64{}
+		s.earlyExecOKByKey = map[execAttemptKey]struct{}{}
 	}
 	if s.earlyExecFailByKey == nil {
 		s.earlyExecFailByKey = map[execAttemptKey]struct{}{}
@@ -960,10 +920,9 @@ func (s *bpftraceSession) recordPendingExecLocked(pending *pendingExec) {
 
 	if pending.confirmed && !pending.dropped && s.syncToken != "" && strings.Contains(pending.rawArgv, s.syncToken) {
 		s.clearPendingForPidLocked(key.pid)
-		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp, false)
+		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp)
 		s.commitExecEventLocked(event)
 		s.hasLastPendingExec = false
-		s.lastAppendedExecEvent = false
 		return
 	}
 
@@ -981,7 +940,6 @@ func (s *bpftraceSession) recordPendingExecLocked(pending *pendingExec) {
 	}
 	s.lastPendingExecKey = key
 	s.hasLastPendingExec = true
-	s.lastAppendedExecEvent = false
 }
 
 func (s *bpftraceSession) endPendingExecLocked(key execAttemptKey) {
@@ -999,17 +957,17 @@ func (s *bpftraceSession) endPendingExecLocked(key execAttemptKey) {
 	pending.ended = true
 	if pending.confirmed {
 		s.clearPendingForPidLocked(key.pid)
-		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp, false)
+		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp)
 		s.commitExecEventLocked(event)
 	}
 }
 
-func (s *bpftraceSession) confirmPendingExecLocked(key execAttemptKey, nsecs int64) {
+func (s *bpftraceSession) confirmPendingExecLocked(key execAttemptKey) {
 	s.ensurePendingMapsLocked()
 
 	pending := s.pendingExecByKey[key]
 	if pending == nil {
-		s.earlyExecOKByKey[key] = nsecs
+		s.earlyExecOKByKey[key] = struct{}{}
 		return
 	}
 	if pending.dropped {
@@ -1024,7 +982,7 @@ func (s *bpftraceSession) confirmPendingExecLocked(key execAttemptKey, nsecs int
 		}
 		// Successful execve replaces the entire process image and terminates sibling threads.
 		s.clearPendingForPidLocked(key.pid)
-		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp, false)
+		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp)
 		s.commitExecEventLocked(event)
 	}
 }
@@ -1100,7 +1058,7 @@ func (s *bpftraceSession) flushConfirmedPendingExecsLocked() {
 			continue
 		}
 		s.clearPendingForPidLocked(pending.key.pid)
-		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp, false)
+		event := buildExecEvent(pending.executable, pending.rawArgv, s.argvMarker, pending.timestamp)
 		s.commitExecEventLocked(event)
 	}
 }
@@ -1300,30 +1258,29 @@ func parseBpftraceExecEnd(rest string) (execAttemptKey, error) {
 	return execAttemptKey{pid: pid, task: task, seq: seq}, nil
 }
 
-func parseBpftraceExecStatus(rest string) (int64, execAttemptKey, error) {
+func parseBpftraceExecStatus(rest string) (execAttemptKey, error) {
 	// Format: <nsecs>\t<pid>\t<task>\t<seq>
 	parts := strings.SplitN(rest, "\t", 4)
 	if len(parts) < 4 {
-		return 0, execAttemptKey{}, fmt.Errorf("parse bpftrace exec status %q: expected timestamp, pid, task, and seq", rest)
+		return execAttemptKey{}, fmt.Errorf("parse bpftrace exec status %q: expected timestamp, pid, task, and seq", rest)
 	}
 
-	nsecs, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64)
-	if err != nil {
-		return 0, execAttemptKey{}, fmt.Errorf("parse bpftrace exec status timestamp %q: %w", parts[0], err)
+	if _, err := strconv.ParseInt(strings.TrimSpace(parts[0]), 10, 64); err != nil {
+		return execAttemptKey{}, fmt.Errorf("parse bpftrace exec status timestamp %q: %w", parts[0], err)
 	}
 	pid, err := strconv.ParseUint(strings.TrimSpace(parts[1]), 10, 64)
 	if err != nil {
-		return 0, execAttemptKey{}, fmt.Errorf("parse bpftrace exec status pid %q: %w", parts[1], err)
+		return execAttemptKey{}, fmt.Errorf("parse bpftrace exec status pid %q: %w", parts[1], err)
 	}
 	task, err := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 64)
 	if err != nil {
-		return 0, execAttemptKey{}, fmt.Errorf("parse bpftrace exec status task %q: %w", parts[2], err)
+		return execAttemptKey{}, fmt.Errorf("parse bpftrace exec status task %q: %w", parts[2], err)
 	}
 	seq, err := strconv.ParseUint(strings.TrimSpace(parts[3]), 10, 64)
 	if err != nil {
-		return 0, execAttemptKey{}, fmt.Errorf("parse bpftrace exec status seq %q: %w", parts[3], err)
+		return execAttemptKey{}, fmt.Errorf("parse bpftrace exec status seq %q: %w", parts[3], err)
 	}
-	return nsecs, execAttemptKey{pid: pid, task: task, seq: seq}, nil
+	return execAttemptKey{pid: pid, task: task, seq: seq}, nil
 }
 
 func resolveTimestampFromNsecs(nsecs int64, hasReadyTS bool, readyWall time.Time, readyNsecs int64) time.Time {
@@ -1341,23 +1298,16 @@ func resolveEventTimestamp(rawNsecs string, hasReadyTS bool, readyWall time.Time
 	return resolveTimestampFromNsecs(nsecs, hasReadyTS, readyWall, readyNsecs), nil
 }
 
-func splitExecArgv(rawArgv string, argvMarker string, trimTrailingNewlines bool) []string {
-	value := rawArgv
-	if trimTrailingNewlines {
-		value = strings.TrimRight(value, "\r\n")
-	}
-	if value == "" || argvMarker == "" {
+func splitExecArgv(rawArgv string, argvMarker string) []string {
+	if rawArgv == "" || argvMarker == "" {
 		return nil
 	}
-	return strings.Split(value, argvMarker)
+	return strings.Split(rawArgv, argvMarker)
 }
 
-func buildExecEvent(executable string, rawArgv string, argvMarker string, timestamp time.Time, trimTrailingNewlines bool) Event {
-	argv := splitExecArgv(rawArgv, argvMarker, trimTrailingNewlines)
+func buildExecEvent(executable string, rawArgv string, argvMarker string, timestamp time.Time) Event {
+	argv := splitExecArgv(rawArgv, argvMarker)
 	joined := rawArgv
-	if trimTrailingNewlines {
-		joined = strings.TrimSpace(strings.TrimRight(rawArgv, "\r\n"))
-	}
 	if len(argv) > 0 {
 		joined = strings.Join(argv, " ")
 	}
@@ -1368,33 +1318,6 @@ func buildExecEvent(executable string, rawArgv string, argvMarker string, timest
 		Command:    formatExecCommand(executable, joined),
 		Timestamp:  timestamp,
 	}
-}
-
-func parseBpftraceExecEvent(rest string, argvMarker string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (Event, bool, error) {
-	parts := strings.SplitN(rest, "\t", 3)
-	if len(parts) < 2 {
-		return Event{}, false, fmt.Errorf("parse bpftrace exec event %q: expected timestamp and command", rest)
-	}
-
-	timestamp, err := resolveEventTimestamp(parts[0], hasReadyTS, readyWall, readyNsecs)
-	if err != nil {
-		return Event{}, false, err
-	}
-
-	var executable string
-	var rawArgv string
-	if len(parts) == 3 {
-		executable = strings.TrimSpace(parts[1])
-		rawArgv = parts[2]
-	} else {
-		rawArgv = parts[1]
-	}
-
-	effectiveMarker := argvMarker
-	if effectiveMarker != "" && !strings.Contains(rawArgv, effectiveMarker) {
-		effectiveMarker = ""
-	}
-	return buildExecEvent(executable, rawArgv, effectiveMarker, timestamp, true), true, nil
 }
 
 func parseBpftraceNetEvent(rest string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (Event, bool, error) {
@@ -1462,10 +1385,10 @@ func parseBpftraceCorrelatedFileEvent(rest string, workdir string, fieldMarker s
 }
 
 func parseBpftraceFileEvent(rest string, workdir string, fieldMarker string, hasReadyTS bool, readyWall time.Time, readyNsecs int64) (Event, bool, error) {
-	// Format: <nsecs>\t<flags>\t[<dirHint>\t]<comm>\t<fieldMarker>\t<path>
-	parts := strings.SplitN(rest, "\t", 3)
-	if len(parts) < 3 {
-		return Event{}, false, fmt.Errorf("parse bpftrace file event %q: expected timestamp, flags, and payload", rest)
+	// Format: <nsecs>\t<flags>\t<dirHint>\t<comm>\t<fieldMarker>\t<path>
+	parts := strings.SplitN(rest, "\t", 4)
+	if len(parts) < 4 {
+		return Event{}, false, fmt.Errorf("parse bpftrace file event %q: expected timestamp, flags, dirHint, and payload", rest)
 	}
 
 	timestamp, err := resolveEventTimestamp(parts[0], hasReadyTS, readyWall, readyNsecs)
@@ -1478,34 +1401,19 @@ func parseBpftraceFileEvent(rest string, workdir string, fieldMarker string, has
 		return Event{}, false, fmt.Errorf("parse bpftrace file flags %q: %w", parts[1], err)
 	}
 
-	dirHint := FileDirHintNone
-	payload := parts[2]
-	if hintPart, afterHint, ok := strings.Cut(payload, "\t"); ok {
-		if hintVal, parseErr := strconv.ParseUint(strings.TrimSpace(hintPart), 10, 64); parseErr == nil {
-			if fieldMarker == "" || strings.Contains(afterHint, "\t"+fieldMarker+"\t") {
-				dirHint = FileDirHint(hintVal)
-				payload = afterHint
-			}
-		}
+	hintVal, err := strconv.ParseUint(strings.TrimSpace(parts[2]), 10, 64)
+	if err != nil {
+		return Event{}, false, fmt.Errorf("parse bpftrace file dirHint %q: %w", parts[2], err)
 	}
+	dirHint := FileDirHint(hintVal)
 
-	var rawComm string
-	var rawPath string
-	if fieldMarker != "" {
-		sep := "\t" + fieldMarker + "\t"
-		commPart, pathPart, ok := strings.Cut(payload, sep)
-		if !ok {
-			return Event{}, false, fmt.Errorf("parse bpftrace file event %q: missing field separator", rest)
-		}
-		rawComm = commPart
-		rawPath = pathPart
-	} else {
-		commPart, pathPart, ok := strings.Cut(payload, "\t")
-		if !ok {
-			return Event{}, false, fmt.Errorf("parse bpftrace file event %q: missing path field", rest)
-		}
-		rawComm = commPart
-		rawPath = pathPart
+	if fieldMarker == "" {
+		return Event{}, false, fmt.Errorf("parse bpftrace file event %q: missing session field marker", rest)
+	}
+	sep := "\t" + fieldMarker + "\t"
+	rawComm, rawPath, ok := strings.Cut(parts[3], sep)
+	if !ok {
+		return Event{}, false, fmt.Errorf("parse bpftrace file event %q: missing field separator", rest)
 	}
 
 	resolvedPath := ResolveFileDirHint(rawPath, dirHint)
@@ -1712,6 +1620,7 @@ func detectBpftraceCapabilities(ctx context.Context, binary string, baseCfg prob
 	caps := cachedBpftraceCaps{maxStrLen: bpftracePortableMaxStringSize}
 
 	found := false
+	hadTimeout := false
 	for _, cand := range candidates {
 		if ctx.Err() != nil {
 			break
@@ -1726,7 +1635,11 @@ func detectBpftraceCapabilities(ctx context.Context, binary string, baseCfg prob
 			if ctx.Err() != nil {
 				break
 			}
-			if verifyBpftraceScript(ctx, binary, checkScript, strLen) {
+			ok, timedOut := verifyBpftraceScript(ctx, binary, checkScript, strLen)
+			if timedOut {
+				hadTimeout = true
+			}
+			if ok {
 				caps = cachedBpftraceCaps{
 					hasTaskFSPwd:             cand.hasTaskFSPwd,
 					secOpenMode:              cand.sec.mode,
@@ -1742,7 +1655,7 @@ func detectBpftraceCapabilities(ctx context.Context, binary string, baseCfg prob
 		}
 	}
 
-	if ctx.Err() == nil {
+	if ctx.Err() == nil && !hadTimeout {
 		probeCapsMu.Lock()
 		probeCapsCache[cacheKey] = caps
 		probeCapsMu.Unlock()
@@ -1795,24 +1708,24 @@ func parseBpftraceInfoKfuncDpath(infoOutput string) bool {
 	return hasKfunc && hasDpath
 }
 
-func verifyBpftraceScript(ctx context.Context, binary string, script string, maxStrLen string) bool {
+func verifyBpftraceScript(ctx context.Context, binary string, script string, maxStrLen string) (bool, bool) {
 	if ctx.Err() != nil {
-		return false
+		return false, false
 	}
 
 	scriptFile, err := os.CreateTemp("", "limier-bpftrace-check-*.bt")
 	if err != nil {
-		return false
+		return false, false
 	}
 	scriptPath := scriptFile.Name()
 	defer os.Remove(scriptPath)
 
 	if _, err := scriptFile.WriteString(script); err != nil {
 		_ = scriptFile.Close()
-		return false
+		return false, false
 	}
 	if err := scriptFile.Close(); err != nil {
-		return false
+		return false, false
 	}
 
 	checkCtx, cancel := context.WithTimeout(ctx, bpftraceProbeCheckTimeout)
@@ -1823,7 +1736,10 @@ func verifyBpftraceScript(ctx context.Context, binary string, script string, max
 	}
 	cmd := exec.CommandContext(checkCtx, binary, "-q", scriptPath)
 	cmd.Env = append(os.Environ(), "BPFTRACE_MAX_STRLEN="+maxStrLen)
-	return cmd.Run() == nil
+	if err := cmd.Run(); err != nil {
+		return false, errors.Is(checkCtx.Err(), context.DeadlineExceeded) && ctx.Err() == nil
+	}
+	return true, false
 }
 
 func kernelHasSymbols(symbols ...string) bool {
@@ -2299,9 +2215,12 @@ func buildFileAccessProbes(cgroupPath string, workdir string, eventMarker string
 			readLines = append(readLines, fmt.Sprintf("        if ($emit == 0 && %s) { $emit = 1; }", match(normWorkdir+"/..")))
 		}
 
-		var relDotLines []string
+		relDotLines := []string{
+			"      $raddr = $addr;",
+			fmt.Sprintf("      if (*(uint8 *)%s($addr + 1) == 0x2f) { $raddr = $addr + 2; }", ptrFn),
+		}
 		for _, prefix := range spec.RelativeDotPrefixes {
-			relDotLines = append(relDotLines, fmt.Sprintf("      if ($emit == 0 && %s) { $emit = 1; }", match(prefix)))
+			relDotLines = append(relDotLines, fmt.Sprintf("      if ($emit == 0 && %s) { $emit = 1; }", bpfPrefixMatch("$raddr", ptrFn, prefix)))
 		}
 
 		dirHintBlock := ""
@@ -2627,7 +2546,6 @@ func buildSecurityFileOpenDentryHintProbe(cgroupPath string, eventMarker string,
 }
 
 type prefixWordBucket struct {
-	key      string
 	word     uint32
 	prefixes []string
 }
@@ -2643,7 +2561,6 @@ func groupPrefixesByWord(prefixes []string) []prefixWordBucket {
 		bucket, ok := byKey[key]
 		if !ok {
 			bucket = &prefixWordBucket{
-				key:  key,
 				word: leUint32(key),
 			}
 			byKey[key] = bucket
