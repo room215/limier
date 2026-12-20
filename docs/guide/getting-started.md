@@ -99,15 +99,16 @@ limier render \
 
 ### If You Are Using The Container Image
 
-From the repository checkout, mount the checkout at the same absolute path inside the container:
+From the repository checkout, mount the checkout at the same absolute path inside the container and pass `LIMIER_WORKSPACE_DIR` inside that mount so the host Docker daemon can bind-mount temporary review workspaces. Because the distroless Limier image does not bundle `bpftrace`, pass `--telemetry-mode off` (which produces an output-only `needs_review` comparison); for required Linux eBPF telemetry, run the Limier binary directly on a Linux host.
 
 Mounting `/var/run/docker.sock` gives the Limier container control over the host Docker daemon so it can create the fixture containers. Use this only on a trusted local machine or an ephemeral or isolated CI runner.
 
 ```sh
-mkdir -p out/limier
+mkdir -p out/limier .limier-tmp
 
 docker run --rm \
   --user "$(id -u):$(id -g)" \
+  -e LIMIER_WORKSPACE_DIR="$PWD/.limier-tmp" \
   -v /var/run/docker.sock:/var/run/docker.sock \
   -v "$PWD:$PWD" \
   -w "$PWD" \
@@ -120,6 +121,7 @@ docker run --rm \
   --fixture fixtures/npm-app \
   --scenario scenarios/npm.yml \
   --rules rules/default.yml \
+  --telemetry-mode off \
   --report out/limier/report.json \
   --summary out/limier/summary.md \
   --evidence out/limier/evidence

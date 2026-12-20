@@ -227,6 +227,60 @@ func TestClassifyFileAccess(t *testing.T) {
 			wantKeep: false,
 		},
 		{
+			name:     "relative workspace npmrc read ignored",
+			path:     ".npmrc",
+			flags:    readFlags,
+			workdir:  "/workspace",
+			wantKeep: false,
+		},
+		{
+			name:     "dot-slash workspace npmrc read ignored",
+			path:     "./.npmrc",
+			flags:    readFlags,
+			workdir:  "/workspace",
+			wantKeep: false,
+		},
+		{
+			name:       "parent traversal npmrc read caught",
+			path:       "../.npmrc",
+			flags:      readFlags,
+			workdir:    "/workspace",
+			wantPath:   "/.npmrc",
+			wantAccess: FileAccessRead,
+			wantScope:  FileScopeSensitiveCredential,
+			wantKeep:   true,
+		},
+		{
+			name:       "dot-slash ssh key read caught",
+			path:       "./.ssh/id_rsa",
+			flags:      readFlags,
+			workdir:    "/workspace",
+			wantPath:   ".ssh/id_rsa",
+			wantAccess: FileAccessRead,
+			wantScope:  FileScopeSensitiveCredential,
+			wantKeep:   true,
+		},
+		{
+			name:       "dot-slash traversal into passwd caught",
+			path:       "./../etc/passwd",
+			flags:      readFlags,
+			workdir:    "/workspace",
+			wantPath:   "/etc/passwd",
+			wantAccess: FileAccessRead,
+			wantScope:  FileScopeSensitiveSystem,
+			wantKeep:   true,
+		},
+		{
+			name:       "root workdir relative traversal into passwd caught",
+			path:       "../etc/passwd",
+			flags:      readFlags,
+			workdir:    "/",
+			wantPath:   "/etc/passwd",
+			wantAccess: FileAccessRead,
+			wantScope:  FileScopeSensitiveSystem,
+			wantKeep:   true,
+		},
+		{
 			name:       "proc self environ read",
 			path:       "/proc/self/environ",
 			flags:      readFlags,
@@ -598,6 +652,26 @@ func TestResolveFileDirHint(t *testing.T) {
 	}
 }
 
+func TestNormalizeWorkdir(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "", want: "/workspace"},
+		{in: "  /app/sub/ ", want: "/app/sub"},
+		{in: "../app", want: "/app"},
+		{in: ".", want: "/"},
+		{in: "/", want: "/"},
+	}
+	for _, tc := range cases {
+		if got := NormalizeWorkdir(tc.in); got != tc.want {
+			t.Fatalf("NormalizeWorkdir(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
 func simulateRawBPFFilter(spec bpfFileFilterSpec, rawPath string, flags uint64, workdir string) bool {
 	if rawPath == "" {
 		return false
@@ -653,8 +727,9 @@ func simulateRawBPFFilter(spec bpfFileFilterSpec, rawPath string, flags uint64, 
 		return false
 	}
 	if strings.HasPrefix(rawPath, ".") {
+		candidate := strings.TrimPrefix(rawPath, "./")
 		for _, prefix := range spec.RelativeDotPrefixes {
-			if strings.HasPrefix(rawPath, prefix) {
+			if strings.HasPrefix(candidate, prefix) {
 				return true
 			}
 		}

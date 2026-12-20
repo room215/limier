@@ -78,11 +78,15 @@ func Load(path string) (Manifest, error) {
 }
 
 func (m *Manifest) applyDefaults() {
+	m.Name = strings.TrimSpace(m.Name)
+	m.Image = strings.TrimSpace(m.Image)
+
 	if m.Repeats == 0 {
 		m.Repeats = defaultRepeats
 	}
 
-	if strings.TrimSpace(m.Workdir) == "" {
+	m.Workdir = strings.TrimSpace(m.Workdir)
+	if m.Workdir == "" {
 		m.Workdir = defaultWorkdir
 	}
 
@@ -90,7 +94,8 @@ func (m *Manifest) applyDefaults() {
 		m.Env = map[string]string{}
 	}
 
-	if strings.TrimSpace(m.Network.Mode) == "" {
+	m.Network.Mode = strings.ToLower(strings.TrimSpace(m.Network.Mode))
+	if m.Network.Mode == "" {
 		m.Network.Mode = "default"
 	}
 
@@ -98,6 +103,11 @@ func (m *Manifest) applyDefaults() {
 		m.Telemetry.Mode = TelemetryModeRequired
 	} else {
 		m.Telemetry.Mode = TelemetryMode(strings.ToLower(strings.TrimSpace(string(m.Telemetry.Mode))))
+	}
+
+	for index := range m.Steps {
+		m.Steps[index].Name = strings.TrimSpace(m.Steps[index].Name)
+		m.Steps[index].Run = strings.ToLower(strings.TrimSpace(m.Steps[index].Run))
 	}
 }
 

@@ -117,6 +117,9 @@ func readManifest(path string) (map[string]any, error) {
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return nil, fmt.Errorf("parse manifest %q: %w", path, err)
 	}
+	if manifest == nil {
+		return nil, fmt.Errorf("parse manifest %q: expected JSON object", path)
+	}
 
 	return manifest, nil
 }

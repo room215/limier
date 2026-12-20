@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -14,7 +15,7 @@ func TestValidateRejectsDuplicateRuleIDsInStableOrder(t *testing.T) {
 	file := File{
 		Version: 1,
 		HardBlock: []Rule{
-			{ID: "dup", Finding: "step_failed"},
+			{ID: "dup", Finding: "new_process_exec"},
 		},
 		Review: []Rule{
 			{ID: " dup ", Finding: "step_stdout_changed"},
@@ -90,5 +91,35 @@ func TestRepositoryRuleFilesLoadAndMatchEmbeddedDefault(t *testing.T) {
 	}
 	if !bytes.Equal(repoDefault, embeddedDefault) {
 		t.Fatal("rules/default.yml and internal/preset/assets/rules/default.yml have diverged")
+	}
+
+	defaultRules, err := Load("../../rules/default.yml")
+	if err != nil {
+		t.Fatalf("Load(default.yml) error = %v", err)
+	}
+	sampleNoiseRules, err := Load("../../rules/default-with-sample-noise.yml")
+	if err != nil {
+		t.Fatalf("Load(default-with-sample-noise.yml) error = %v", err)
+	}
+	if !reflect.DeepEqual(defaultRules.HardBlock, sampleNoiseRules.HardBlock) || !reflect.DeepEqual(defaultRules.Review, sampleNoiseRules.Review) {
+		t.Fatal("rules/default-with-sample-noise.yml hard_block/review rules have diverged from rules/default.yml")
+	}
+}
+
+func TestValidateNormalizesWhitespaceInRuleFields(t *testing.T) {
+	t.Parallel()
+
+	file := File{
+		Version: 1,
+		Review: []Rule{
+			{ID: " r1 ", Finding: " new_process_exec ", Step: " exercise "},
+		},
+	}
+	if err := file.Validate(); err != nil {
+		t.Fatalf("Validate() error = %v", err)
+	}
+	got := file.Review[0]
+	if got.ID != "r1" || got.Finding != "new_process_exec" || got.Step != "exercise" {
+		t.Fatalf("normalized rule = %#v, want trimmed ID/Finding/Step", got)
 	}
 }

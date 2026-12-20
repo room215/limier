@@ -154,12 +154,6 @@ func findNearestGitAncestor(dir string) string {
 	}
 }
 
-// ExtractGit inspects the git diff between baseRef and headRef in repoDir and
-// extracts comparable dependency upgrades, manual-review issues, and removals.
-func ExtractGit(ctx context.Context, repoDir string, baseRef string, headRef string) (Result, error) {
-	return ExtractGitWithOptions(ctx, repoDir, baseRef, headRef, ExtractOptions{})
-}
-
 // ExtractGitWithOptions inspects the git diff between baseRef and headRef in repoDir
 // with additional caller-configured policy paths guarded against PR modification.
 func ExtractGitWithOptions(ctx context.Context, repoDir string, baseRef string, headRef string, opts ExtractOptions) (Result, error) {
@@ -314,12 +308,6 @@ func ReadGitRegularFile(ctx context.Context, repoDir string, commitRef string, r
 	return content, true, nil
 }
 
-// ExtractChanges parses a set of base/head dependency file changes without
-// invoking git, making parser behavior directly unit-testable.
-func ExtractChanges(changes []FileChange) Result {
-	return ExtractChangesWithOptions(changes, ExtractOptions{})
-}
-
 // ExtractChangesWithOptions parses base/head changes while guarding additional
 // repository-relative policy, scenario, or fixture paths.
 func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result {
@@ -471,10 +459,10 @@ func classifyFilePath(filePath string) classifiedFile {
 
 	segments := strings.Split(clean, "/")
 	for i, seg := range segments {
-		if seg == "node_modules" && i < len(segments)-1 {
+		if seg == "node_modules" {
 			return classifiedFile{ecosystem: "npm", role: roleUnsupported, kind: "vendored"}
 		}
-		if seg == "vendor" && i < len(segments)-1 {
+		if seg == "vendor" {
 			return classifiedFile{role: roleUnsupported, kind: "vendored"}
 		}
 		if seg == ".yarn" && i+1 < len(segments) {
@@ -858,6 +846,17 @@ func nearestDirMatchSlice[T any](dir string, byDir map[string][]T) []T {
 	return matches
 }
 
-func bytesTrimSpace(data []byte) []byte {
-	return []byte(strings.TrimSpace(string(data)))
+// uniqueMatchingLockUpgrade returns the single agreed-upon upgrade when all
+// matching lockfile upgrades resolve the exact same version transition.
+func uniqueMatchingLockUpgrade(upgrades []Upgrade) (Upgrade, bool) {
+	if len(upgrades) == 0 {
+		return Upgrade{}, false
+	}
+	first := upgrades[0]
+	for _, u := range upgrades[1:] {
+		if u.CurrentVersion != first.CurrentVersion || u.CandidateVersion != first.CandidateVersion {
+			return Upgrade{}, false
+		}
+	}
+	return first, true
 }

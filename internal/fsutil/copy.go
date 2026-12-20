@@ -33,10 +33,6 @@ type CopyOptions struct {
 	SkipTopLevelDirs []string
 }
 
-func CopyTree(src string, dst string) error {
-	return CopyTreeWithOptions(src, dst, CopyOptions{})
-}
-
 func CopyTreeWithOptions(src string, dst string, opts CopyOptions) error {
 	skipTopLevel := make(map[string]struct{}, len(opts.SkipTopLevelDirs))
 	for _, dir := range opts.SkipTopLevelDirs {
@@ -46,6 +42,10 @@ func CopyTreeWithOptions(src string, dst string, opts CopyOptions) error {
 	return filepath.WalkDir(src, func(path string, entry fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+
+		if entry.Type()&os.ModeSymlink != 0 {
+			return &SymlinkError{Path: path}
 		}
 
 		rel, err := filepath.Rel(src, path)
@@ -71,10 +71,6 @@ func CopyTreeWithOptions(src string, dst string, opts CopyOptions) error {
 			return os.MkdirAll(dst, info.Mode().Perm()|0o700)
 		}
 
-		if entry.Type()&os.ModeSymlink != 0 {
-			return &SymlinkError{Path: path}
-		}
-
 		target := filepath.Join(dst, rel)
 		info, err := entry.Info()
 		if err != nil {
@@ -83,6 +79,10 @@ func CopyTreeWithOptions(src string, dst string, opts CopyOptions) error {
 
 		if entry.IsDir() {
 			return os.MkdirAll(target, info.Mode().Perm()|0o700)
+		}
+
+		if !entry.Type().IsRegular() {
+			return fmt.Errorf("unsupported non-regular fixture entry %q (mode %s)", path, entry.Type())
 		}
 
 		return copyFile(path, target, info.Mode().Perm())

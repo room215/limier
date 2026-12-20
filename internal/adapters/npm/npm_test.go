@@ -170,6 +170,18 @@ func TestPrepareWorkspaceRejectsPathTraversalPackageName(t *testing.T) {
 	}
 }
 
+func TestUpdateDependencyVersionRejectsNullManifest(t *testing.T) {
+	t.Parallel()
+
+	path := filepath.Join(t.TempDir(), manifestName)
+	if err := os.WriteFile(path, []byte("null\n"), 0o644); err != nil {
+		t.Fatalf("WriteFile() error = %v", err)
+	}
+	if err := updateDependencyVersion(path, "left-pad", "1.1.0"); err == nil || !strings.Contains(err.Error(), "expected JSON object") {
+		t.Fatalf("updateDependencyVersion(null) error = %v, want JSON object error", err)
+	}
+}
+
 func writePackageManifestAt(t *testing.T, path string, manifest map[string]any) {
 	t.Helper()
 

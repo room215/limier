@@ -1,6 +1,7 @@
 package analysis
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -64,7 +65,7 @@ type corpusEvent struct {
 	Scope      string   `yaml:"scope"`
 }
 
-func TestPhaseSevenValidationCorpus(t *testing.T) {
+func TestValidationCorpus(t *testing.T) {
 	t.Parallel()
 
 	repoRoot := filepath.Clean(filepath.Join("..", ".."))
@@ -88,8 +89,8 @@ func TestPhaseSevenValidationCorpus(t *testing.T) {
 			}
 
 			result := Evaluate(
-				buildCorpusSide(filepath.Base(path), "baseline", testCase.Baseline),
-				buildCorpusSide(filepath.Base(path), "candidate", testCase.Candidate),
+				buildCorpusSide(t, filepath.Base(path), "baseline", testCase.Baseline),
+				buildCorpusSide(t, filepath.Base(path), "candidate", testCase.Candidate),
 				testCase.ExpectedExitCode,
 				ruleSet,
 			)
@@ -111,6 +112,8 @@ func TestPhaseSevenValidationCorpus(t *testing.T) {
 				if result.Diagnostic.Code != testCase.Want.DiagnosticCode {
 					t.Fatalf("diagnostic code = %q, want %q", result.Diagnostic.Code, testCase.Want.DiagnosticCode)
 				}
+			} else if result.Diagnostic != nil {
+				t.Fatalf("diagnostic = %#v, want nil for conclusive case", result.Diagnostic)
 			}
 		})
 	}
@@ -125,14 +128,17 @@ func loadCorpusCase(t *testing.T, path string) corpusCase {
 	}
 
 	var testCase corpusCase
-	if err := yaml.Unmarshal(data, &testCase); err != nil {
-		t.Fatalf("yaml.Unmarshal(%q) error = %v", path, err)
+	decoder := yaml.NewDecoder(bytes.NewReader(data))
+	decoder.KnownFields(true)
+	if err := decoder.Decode(&testCase); err != nil {
+		t.Fatalf("yaml.Decode(%q) error = %v", path, err)
 	}
 
 	return testCase
 }
 
-func buildCorpusSide(caseName string, sideName string, side corpusSide) report.Side {
+func buildCorpusSide(t *testing.T, caseName string, sideName string, side corpusSide) report.Side {
+	t.Helper()
 	runs := make([]report.Run, 0, len(side.Runs))
 	for runIndex, run := range side.Runs {
 		steps := make([]report.Step, 0, len(run.Steps))
@@ -178,10 +184,13 @@ func buildCorpusSide(caseName string, sideName string, side corpusSide) report.S
 		})
 	}
 
-	summary, _ := AssessSide(runs)
+	summary, stable := AssessSide(runs)
+	if stable != side.Stable {
+		t.Fatalf("%s %s: AssessSide(runs) stable = %t, want corpus stable = %t", caseName, sideName, stable, side.Stable)
+	}
 
 	return report.Side{
-		Stable:  side.Stable,
+		Stable:  stable,
 		Summary: summary,
 		Runs:    runs,
 	}

@@ -32,7 +32,7 @@ func NormalizeWorkdir(workdir string) string {
 	}
 	cleaned := path.Clean(trimmed)
 	if !strings.HasPrefix(cleaned, "/") {
-		cleaned = "/" + cleaned
+		cleaned = path.Clean("/" + cleaned)
 	}
 	return cleaned
 }
@@ -397,9 +397,6 @@ func defaultBPFFileFilterSpec() bpfFileFilterSpec {
 	for _, sub := range sensitiveCredentialSubpathPrefixes {
 		addRelDot(sub)
 	}
-	for _, base := range sensitiveCredentialOutsideWorkspaceBasenames {
-		addRelDot(base)
-	}
 	for _, base := range sensitiveCredentialAlwaysBasenames {
 		addRelDot(base)
 	}
@@ -486,9 +483,7 @@ func ClassifyFileAccess(rawPath string, flags uint64, workdir string) (cleanPath
 	normWorkdir := NormalizeWorkdir(workdir)
 	cleanPath = path.Clean(trimmed)
 	if !strings.HasPrefix(cleanPath, "/") && (cleanPath == ".." || strings.HasPrefix(cleanPath, "../")) {
-		if normWorkdir != "/" {
-			cleanPath = path.Clean(path.Join(normWorkdir, cleanPath))
-		}
+		cleanPath = path.Clean(path.Join(normWorkdir, cleanPath))
 	}
 
 	isWrite := (flags & LinuxOpenWriteFlags) != 0
@@ -554,7 +549,7 @@ func isSensitiveCredentialPath(cleanPath string, inWorkspace bool) bool {
 		}
 	}
 
-	if !inWorkspace {
+	if strings.HasPrefix(cleanPath, "/") && !inWorkspace {
 		for _, b := range sensitiveCredentialOutsideWorkspaceBasenames {
 			if base == b {
 				return true

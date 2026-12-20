@@ -207,6 +207,36 @@ func TestResolveInstalledVersionMatchesRenamedDirectDependency(t *testing.T) {
 	}
 }
 
+func TestMatchesDependencyDoesNotRewriteDifferentPackageUnderMatchingAlias(t *testing.T) {
+	t.Parallel()
+
+	manifestPath := writeCargoManifest(t, `
+[package]
+name = "demo"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+serde = { package = "other-crate", version = "0.5.0" }
+real_serde = { package = "serde", version = "1.0.200" }
+`)
+
+	if err := updateDependencyRequirement(manifestPath, "serde", "1.0.219"); err != nil {
+		t.Fatalf("updateDependencyRequirement() error = %v", err)
+	}
+
+	doc := readCargoManifest(t, manifestPath)
+	deps := doc["dependencies"].(map[string]any)
+	other := deps["serde"].(map[string]any)
+	if other["version"] != "0.5.0" {
+		t.Fatalf("renamed other-crate version = %v, want unchanged 0.5.0", other["version"])
+	}
+	realSerde := deps["real_serde"].(map[string]any)
+	if realSerde["version"] != "=1.0.219" {
+		t.Fatalf("real_serde version = %v, want =1.0.219", realSerde["version"])
+	}
+}
+
 func writeCargoManifest(t *testing.T, contents string) string {
 	t.Helper()
 

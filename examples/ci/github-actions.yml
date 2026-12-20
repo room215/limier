@@ -6,16 +6,16 @@ on:
 
 permissions:
   contents: read
-  pull-requests: read
 
 jobs:
   dependency-review:
     name: dependency-review
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
 
       - name: Run Limier dependency review
-        uses: room215/limier-action@v1
+        uses: room215/limier-action@v2

@@ -129,8 +129,8 @@ type Output struct {
 }
 
 type StepEvidence struct {
-	Stdout OutputFile `json:"stdout,omitempty"`
-	Stderr OutputFile `json:"stderr,omitempty"`
+	Stdout OutputFile `json:"stdout"`
+	Stderr OutputFile `json:"stderr"`
 }
 
 type OutputFile struct {
@@ -206,15 +206,17 @@ func NewDiagnostic(category DiagnosticCategory, code string, summary string, sug
 }
 
 func (h RuleHit) FormatLine() string {
-	line := fmt.Sprintf("- %s matched `%s`", h.Category, h.RuleID)
+	line := fmt.Sprintf("- %s matched `%s`", SanitizeMarkdownLine(h.Category), SanitizeMarkdownLine(h.RuleID))
 	if strings.TrimSpace(h.Reason) != "" {
-		line += ": " + h.Reason
+		line += ": " + SanitizeMarkdownLine(h.Reason)
 	}
 	return line
 }
 
 func (r Report) Inconclusive() bool {
-	return r.TechnicalVerdict == verdict.TechnicalInconclusive || r.ExitCode == verdict.ExitCode(verdict.RecommendationRerun)
+	return r.TechnicalVerdict == verdict.TechnicalInconclusive ||
+		r.OperatorRecommendation == verdict.RecommendationRerun ||
+		r.ExitCode == verdict.ExitCode(verdict.RecommendationRerun)
 }
 
 func (r Report) ComparisonLine() string {
@@ -363,22 +365,26 @@ func BuildSummary(runReport Report) string {
 		lines = append(lines, "")
 		lines = append(lines, "## Diagnostic", "")
 		lines = append(lines, fmt.Sprintf("- Category: `%s`", runReport.Diagnostic.Category))
-		lines = append(lines, fmt.Sprintf("- Code: `%s`", DisplayValue(runReport.Diagnostic.Code)))
-		lines = append(lines, fmt.Sprintf("- Summary: %s", DisplayValue(runReport.Diagnostic.Summary)))
+		lines = append(lines, fmt.Sprintf("- Code: `%s`", SanitizeMarkdownLine(DisplayValue(runReport.Diagnostic.Code))))
+		lines = append(lines, fmt.Sprintf("- Summary: %s", SanitizeMarkdownLine(DisplayValue(runReport.Diagnostic.Summary))))
 		if runReport.Diagnostic.SuggestedAction != "" {
-			lines = append(lines, fmt.Sprintf("- Suggested action: %s", runReport.Diagnostic.SuggestedAction))
+			lines = append(lines, fmt.Sprintf("- Suggested action: %s", SanitizeMarkdownLine(runReport.Diagnostic.SuggestedAction)))
 		}
 		for _, path := range runReport.Diagnostic.Evidence {
-			lines = append(lines, fmt.Sprintf("- Diagnostic evidence: %s", path))
+			lines = append(lines, fmt.Sprintf("- Diagnostic evidence: %s", SanitizeMarkdownLine(path)))
 		}
 	}
 
 	lines = append(lines, "")
 	lines = append(lines, "## Why This Verdict", "")
 	if runReport.Diagnostic != nil {
-		lines = append(lines, "- "+runReport.Diagnostic.Summary)
+		lines = append(lines, "- "+SanitizeMarkdownLine(runReport.Diagnostic.Summary))
 	} else if runReport.Telemetry.Status == TelemetryStatusDisabled {
-		lines = append(lines, "- Kernel-level telemetry was disabled, so this comparison requires human review.")
+		if runReport.OperatorRecommendation == verdict.RecommendationBlock {
+			lines = append(lines, "- Kernel-level telemetry was disabled, so telemetry coverage was unavailable while a hard-block rule matched.")
+		} else {
+			lines = append(lines, "- Kernel-level telemetry was disabled, so this comparison requires human review.")
+		}
 		for _, hit := range runReport.RuleHits {
 			lines = append(lines, hit.FormatLine())
 		}
@@ -392,7 +398,7 @@ func BuildSummary(runReport Report) string {
 
 	lines = append(lines, "")
 	lines = append(lines, "## Next Step", "")
-	lines = append(lines, "- "+runReport.NextStep())
+	lines = append(lines, "- "+SanitizeMarkdownLine(runReport.NextStep()))
 	lines = append(lines, "")
 	lines = append(lines, "## Evidence", "")
 	lines = append(lines, fmt.Sprintf("- Root: %s", DisplayValue(runReport.Evidence.RootPath)))
@@ -424,10 +430,19 @@ func DisplayValue(value string) string {
 	return value
 }
 
+// SanitizeMarkdownLine prevents untrusted runtime values from injecting new
+// Markdown lines or breaking bullet lists in summaries and PR comments.
+func SanitizeMarkdownLine(value string) string {
+	value = strings.ReplaceAll(value, "\r\n", `\n`)
+	value = strings.ReplaceAll(value, "\r", `\n`)
+	value = strings.ReplaceAll(value, "\n", `\n`)
+	return value
+}
+
 func DisplayFinding(finding Finding) string {
-	line := finding.Message
+	line := SanitizeMarkdownLine(finding.Message)
 	if strings.TrimSpace(finding.Phase) != "" {
-		line += fmt.Sprintf(" [%s]", finding.Phase)
+		line += fmt.Sprintf(" [%s]", SanitizeMarkdownLine(finding.Phase))
 	}
 
 	return line

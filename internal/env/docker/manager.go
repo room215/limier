@@ -164,12 +164,19 @@ func (m Manager) Run(ctx context.Context, request RunRequest) (result RunResult,
 	for index, step := range request.Steps {
 		keepAlive := index < len(request.Steps)-1
 		stepResult, stepEvents, err := m.executeStep(ctx, containerName, containerCgroupPath, request, index, step, keepAlive)
-		result.Steps = append(result.Steps, stepResult)
-		result.EvidenceFiles = append(result.EvidenceFiles, stepResult.Evidence.Stdout.Path, stepResult.Evidence.Stderr.Path)
+		if stepResult.Name != "" {
+			result.Steps = append(result.Steps, stepResult)
+			if stepResult.Evidence.Stdout.Path != "" {
+				result.EvidenceFiles = append(result.EvidenceFiles, stepResult.Evidence.Stdout.Path)
+			}
+			if stepResult.Evidence.Stderr.Path != "" {
+				result.EvidenceFiles = append(result.EvidenceFiles, stepResult.Evidence.Stderr.Path)
+			}
+		}
 		result.Events = append(result.Events, stepEvents...)
 		if err != nil {
 			if writeErr := persistEvents(&result, request.EvidenceDir); writeErr != nil {
-				return result, writeErr
+				return result, errors.Join(err, writeErr)
 			}
 			return result, err
 		}
@@ -269,7 +276,6 @@ func (m Manager) executeStep(ctx context.Context, containerName string, containe
 			Name:                step.Name,
 			ContainerCgroupPath: containerCgroupPath,
 			Workdir:             request.Workdir,
-			KeepAlive:           keepAlive,
 		})
 		if err != nil {
 			_ = stdoutCapture.Close()

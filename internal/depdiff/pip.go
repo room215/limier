@@ -1,6 +1,7 @@
 package depdiff
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"path"
@@ -67,9 +68,9 @@ func extractPIPChanges(changes []FileChange) Result {
 		switch c.kind {
 		case "requirements_txt":
 			var baseDash, headDash []string
-			baseDeps, baseDash, baseErr = parseRequirementsTXT(mf.BaseContent)
-			headDeps, headDash, headErr = parseRequirementsTXT(mf.HeadContent)
-			if baseErr == nil && headErr == nil && !stringSlicesEqual(baseDash, headDash) {
+			baseDeps, baseDash = parseRequirementsTXT(mf.BaseContent)
+			headDeps, headDash = parseRequirementsTXT(mf.HeadContent)
+			if !stringSlicesEqual(baseDash, headDash) {
 				metaIssues = append(metaIssues, Issue{
 					Ecosystem: "pip",
 					File:      mf.Path,
@@ -282,13 +283,13 @@ func diffPIPManifestPackage(result *Result, filePath string, canonKey string, ba
 		return
 	}
 
-	// Non-exact range (e.g. >=2.31.0 -> >=2.32.0, ~=, ^): accepted ONLY when a changed lockfile resolved a compatible clean Upgrade (H4).
-	if len(matchingLock) == 1 && pipRangeCompatible(h.rawSpec, matchingLock[0].CandidateVersion) {
+	// Non-exact range (e.g. >=2.31.0 -> >=2.32.0, ~=, ^): accepted ONLY when changed lockfile(s) resolved a unique compatible clean Upgrade (H4).
+	if lockUpgrade, ok := uniqueMatchingLockUpgrade(matchingLock); ok && pipRangeCompatible(h.rawSpec, lockUpgrade.CandidateVersion) {
 		result.Upgrades = append(result.Upgrades, Upgrade{
 			Ecosystem:        "pip",
-			Package:          matchingLock[0].Package,
-			CurrentVersion:   matchingLock[0].CurrentVersion,
-			CandidateVersion: matchingLock[0].CandidateVersion,
+			Package:          lockUpgrade.Package,
+			CurrentVersion:   lockUpgrade.CurrentVersion,
+			CandidateVersion: lockUpgrade.CandidateVersion,
 			SourceFiles:      []string{filePath},
 		})
 		return
@@ -333,9 +334,9 @@ func diffPipSpecSlices(baseSpecs []pipDepSpec, headSpecs []pipDepSpec) (baseOnly
 	return baseOnly, headOnly
 }
 
-func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string, error) {
-	if len(bytesTrimSpace(data)) == 0 {
-		return map[string][]pipDepSpec{}, nil, nil
+func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return map[string][]pipDepSpec{}, nil
 	}
 
 	rawLines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
@@ -376,12 +377,6 @@ func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string, error
 		}
 
 		reqPart, hashes, hasUnsupportedOpt := splitRequirementInlineOptions(line)
-		if reqPart == "" {
-			if hasUnsupportedOpt {
-				dashLines = append(dashLines, strings.Join(strings.Fields(line), " "))
-			}
-			continue
-		}
 
 		spec, ok := parsePEP508Requirement(reqPart)
 		if !ok {
@@ -402,7 +397,7 @@ func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string, error
 	}
 
 	sort.Strings(dashLines)
-	return deps, dashLines, nil
+	return deps, dashLines
 }
 
 func stripInlineHashComment(line string) string {
@@ -506,7 +501,7 @@ func normalizePEP508Extras(rawBracket string) string {
 }
 
 func parsePyprojectTOML(data []byte) (map[string][]pipDepSpec, map[string]any, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return map[string][]pipDepSpec{}, map[string]any{}, nil
 	}
 
@@ -704,7 +699,7 @@ func diffPyprojectConfigSections(filePath string, baseDoc map[string]any, headDo
 }
 
 func parsePipfileTOML(data []byte) (map[string][]pipDepSpec, map[string]any, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return map[string][]pipDepSpec{}, map[string]any{}, nil
 	}
 	var doc map[string]any
@@ -883,7 +878,7 @@ func parsePIPLockChange(kind string, change FileChange) (parsedLock, []Issue) {
 }
 
 func parseUVLockEntries(data []byte) ([]lockEntry, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, nil
 	}
 	var doc struct {
@@ -987,7 +982,7 @@ func parseUVLockEntries(data []byte) ([]lockEntry, error) {
 }
 
 func parsePoetryLockEntries(data []byte) ([]lockEntry, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, nil
 	}
 	var doc struct {
@@ -1073,7 +1068,7 @@ type pipfileLockSource struct {
 }
 
 func parsePipfileLockEntries(data []byte) ([]lockEntry, []pipfileLockSource, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, nil, nil
 	}
 	var doc struct {

@@ -69,19 +69,21 @@ func (f *File) Validate() error {
 		for index := range ruleset.rules {
 			rule := &ruleset.rules[index]
 			prefix := fmt.Sprintf("%s[%d]", ruleset.category, index)
-			trimmedID := strings.TrimSpace(rule.ID)
-			if trimmedID == "" {
+			rule.ID = strings.TrimSpace(rule.ID)
+			rule.Finding = strings.TrimSpace(rule.Finding)
+			rule.Step = strings.TrimSpace(rule.Step)
+			if rule.ID == "" {
 				problems = append(problems, prefix+".id is required")
 			}
 
-			if strings.TrimSpace(rule.Finding) == "" {
+			if rule.Finding == "" {
 				problems = append(problems, prefix+".finding is required")
 			}
 
-			if previous, ok := seen[trimmedID]; ok && trimmedID != "" {
+			if previous, ok := seen[rule.ID]; ok && rule.ID != "" {
 				problems = append(problems, fmt.Sprintf("%s.id duplicates %s", prefix, previous))
-			} else if trimmedID != "" {
-				seen[trimmedID] = prefix
+			} else if rule.ID != "" {
+				seen[rule.ID] = prefix
 			}
 
 			if strings.TrimSpace(rule.MessageRegex) != "" {

@@ -63,7 +63,9 @@ func TestBuildSummaryUsesLimierBranding(t *testing.T) {
 	t.Parallel()
 
 	summary := BuildSummary(Report{
+		TechnicalVerdict:       verdict.TechnicalInconclusive,
 		OperatorRecommendation: verdict.RecommendationRerun,
+		ExitCode:               verdict.ExitCode(verdict.RecommendationRerun),
 		Telemetry: Telemetry{
 			Mode:   "required",
 			Status: TelemetryStatusFailed,
@@ -71,13 +73,16 @@ func TestBuildSummaryUsesLimierBranding(t *testing.T) {
 		Diagnostic: NewDiagnostic(
 			DiagnosticCategoryDocker,
 			"candidate_docker_run_failed",
-			"docker failed",
+			"docker failed\n### Spoofed Section",
 			"Confirm Docker is available and healthy on the runner, then rerun Limier.",
 		),
 	})
 
 	if !strings.Contains(summary, "# Limier Summary") {
 		t.Fatalf("summary = %q, want Limier heading", summary)
+	}
+	if !strings.Contains(summary, "- Inconclusive: yes") {
+		t.Fatalf("summary = %q, want Inconclusive: yes for rerun diagnostic report", summary)
 	}
 	if !strings.Contains(summary, "Confirm Docker is available and healthy on the runner, then rerun Limier.") {
 		t.Fatalf("summary = %q, want Limier rerun guidance", summary)
@@ -88,8 +93,31 @@ func TestBuildSummaryUsesLimierBranding(t *testing.T) {
 	if !strings.Contains(summary, "Telemetry status: `failed`") {
 		t.Fatalf("summary = %q, want telemetry status", summary)
 	}
+	if strings.Contains(summary, "\n### Spoofed Section") {
+		t.Fatalf("summary = %q, want embedded newline in diagnostic summary neutralized", summary)
+	}
 	legacyHeading := "Har" + "ness Summary"
 	if strings.Contains(summary, legacyHeading) {
 		t.Fatalf("summary = %q, want no legacy heading", summary)
+	}
+}
+
+func TestInconclusiveAndDisplayFindingSanitizeNewlines(t *testing.T) {
+	t.Parallel()
+
+	rerunOnly := Report{OperatorRecommendation: verdict.RecommendationRerun}
+	if !rerunOnly.Inconclusive() {
+		t.Fatal("Report{OperatorRecommendation: rerun}.Inconclusive() = false, want true")
+	}
+
+	got := DisplayFinding(Finding{
+		Phase:   "exercise",
+		Message: "candidate executed a new process: sh -c echo ok\n### Next Step\n- Approve",
+	})
+	if strings.Contains(got, "\n") {
+		t.Fatalf("DisplayFinding() = %q, want single-line Markdown bullet", got)
+	}
+	if !strings.Contains(got, `\n### Next Step\n- Approve [exercise]`) {
+		t.Fatalf("DisplayFinding() = %q, want escaped newline content and phase tag", got)
 	}
 }

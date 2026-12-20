@@ -1,6 +1,7 @@
 package depdiff
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"net/url"
@@ -41,9 +42,6 @@ func extractNPMChanges(changes []FileChange) Result {
 
 	// 2. Diff every changed package.json manifest (H3, H4, M1, M4).
 	for _, mf := range manifests {
-		if mf.Status == "A" && len(bytesTrimSpace(mf.BaseContent)) == 0 {
-			// New manifest added: every declared dependency is an addition with no baseline.
-		}
 		baseDoc, baseErr := parsePackageJSONDoc(mf.BaseContent)
 		headDoc, headErr := parsePackageJSONDoc(mf.HeadContent)
 		if baseErr != nil || headErr != nil {
@@ -184,13 +182,13 @@ func extractNPMChanges(changes []FileChange) Result {
 					continue
 				}
 
-				// Range spec (e.g., ^1.0.0 -> ^1.1.0): accepted ONLY when a changed lockfile resolved a compatible clean Upgrade (H4).
-				if len(matchingLock) == 1 && semverRangeCompatible(headSpec, matchingLock[0].CandidateVersion, false) {
+				// Range spec (e.g., ^1.0.0 -> ^1.1.0): accepted ONLY when changed lockfile(s) resolved a unique compatible clean Upgrade (H4).
+				if lockUpgrade, ok := uniqueMatchingLockUpgrade(matchingLock); ok && semverRangeCompatible(headSpec, lockUpgrade.CandidateVersion, false) {
 					result.Upgrades = append(result.Upgrades, Upgrade{
 						Ecosystem:        "npm",
 						Package:          name,
-						CurrentVersion:   matchingLock[0].CurrentVersion,
-						CandidateVersion: matchingLock[0].CandidateVersion,
+						CurrentVersion:   lockUpgrade.CurrentVersion,
+						CandidateVersion: lockUpgrade.CandidateVersion,
 						SourceFiles:      []string{mf.Path},
 					})
 					continue
@@ -214,7 +212,7 @@ type packageJSONDoc struct {
 }
 
 func parsePackageJSONDoc(data []byte) (packageJSONDoc, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return packageJSONDoc{raw: map[string]any{}, deps: map[string]string{}}, nil
 	}
 	var raw map[string]any
@@ -344,19 +342,8 @@ func parseNPMLockChange(kind string, change FileChange) (parsedLock, []Issue) {
 		return out, nil
 
 	case "yarn_lock":
-		baseEntries, baseMeta, baseErr := parseYarnLockEntries(change.BaseContent)
-		headEntries, headMeta, headErr := parseYarnLockEntries(change.HeadContent)
-		if baseErr != nil || headErr != nil {
-			errMsg := baseErr
-			if errMsg == nil {
-				errMsg = headErr
-			}
-			return out, []Issue{{
-				Ecosystem: "npm",
-				File:      change.Path,
-				Message:   fmt.Sprintf("parse %s: %v", change.Path, errMsg),
-			}}
-		}
+		baseEntries, baseMeta := parseYarnLockEntries(change.BaseContent)
+		headEntries, headMeta := parseYarnLockEntries(change.HeadContent)
 		out.baseEntries = baseEntries
 		out.headEntries = headEntries
 		if baseMeta.isBerry && headMeta.isBerry && (baseMeta.cacheKey != headMeta.cacheKey || baseMeta.version != headMeta.version) {
@@ -383,7 +370,7 @@ type npmLockV1Dep struct {
 }
 
 func parsePackageLockEntries(filePath string, data []byte) ([]lockEntry, []Issue, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, nil, nil
 	}
 	var doc struct {
@@ -413,6 +400,7 @@ func parsePackageLockEntries(filePath string, data []byte) ([]lockEntry, []Issue
 		sort.Strings(paths)
 
 		pkgIdentities := map[string]struct{}{}
+		pkgWorkspaces := map[string]struct{}{}
 		for _, pkgPath := range paths {
 			if pkgPath == "" {
 				continue
@@ -429,12 +417,16 @@ func parsePackageLockEntries(filePath string, data []byte) ([]lockEntry, []Issue
 						name = pkgPath
 					}
 				}
+				resolved := strings.TrimSpace(entry.Resolved)
+				if resolved != "" {
+					pkgWorkspaces[name+"|"+path.Clean(resolved)] = struct{}{}
+				}
 				entries = append(entries, lockEntry{
 					Package:         name,
 					Version:         strings.TrimSpace(entry.Version),
 					Location:        pkgPath,
 					Workspace:       true,
-					WorkspaceTarget: "link:" + strings.TrimSpace(entry.Resolved),
+					WorkspaceTarget: "link:" + resolved,
 				})
 				continue
 			}
@@ -443,6 +435,7 @@ func parsePackageLockEntries(filePath string, data []byte) ([]lockEntry, []Issue
 				if name == "" {
 					name = pkgPath
 				}
+				pkgWorkspaces[name+"|"+path.Clean(pkgPath)] = struct{}{}
 				entries = append(entries, lockEntry{
 					Package:         name,
 					Version:         strings.TrimSpace(entry.Version),
@@ -474,6 +467,16 @@ func parsePackageLockEntries(filePath string, data []byte) ([]lockEntry, []Issue
 			collectNPMV1Deps(doc.Dependencies, "dependencies", &v1Entries)
 			for _, v1 := range v1Entries {
 				if v1.Workspace {
+					relTarget := path.Clean(strings.TrimPrefix(v1.WorkspaceTarget, "file:"))
+					if _, ok := pkgWorkspaces[v1.Package+"|"+relTarget]; ok {
+						continue
+					}
+					issues = append(issues, Issue{
+						Ecosystem: "npm",
+						Package:   v1.Package,
+						File:      filePath,
+						Message:   fmt.Sprintf("npm lockfile %s has legacy dependencies file entry %s@%s that does not match packages section", filePath, v1.Package, v1.Version),
+					})
 					continue
 				}
 				if !v1.Registry || v1.RawReason != "" {
@@ -591,7 +594,7 @@ func buildPackageLockRegistryEntry(pkgName string, rawVersion string, rawResolve
 }
 
 func parsePnpmLockEntries(data []byte) ([]lockEntry, map[string]any, error) {
-	if len(bytesTrimSpace(data)) == 0 {
+	if len(bytes.TrimSpace(data)) == 0 {
 		return nil, map[string]any{}, nil
 	}
 	var raw map[string]any
@@ -621,7 +624,6 @@ func parsePnpmLockEntries(data []byte) ([]lockEntry, map[string]any, error) {
 				Commit    string `yaml:"commit"`
 			} `yaml:"resolution"`
 		} `yaml:"packages"`
-		Snapshots map[string]any `yaml:"snapshots"`
 	}
 	if err := yaml.Unmarshal(data, &doc); err != nil {
 		return nil, nil, err
@@ -629,7 +631,7 @@ func parsePnpmLockEntries(data []byte) ([]lockEntry, map[string]any, error) {
 
 	var entries []lockEntry
 
-	// Always inspect importers / top-level dependencies for link/file/patch/url/git references.
+	// Always inspect importers / top-level dependencies for link/file/patch/url/git/alias/workspace references.
 	inspectImporterSection := func(importerPath string, section map[string]any) {
 		for name, val := range section {
 			var verStr string
@@ -654,12 +656,7 @@ func parsePnpmLockEntries(data []byte) ([]lockEntry, map[string]any, error) {
 					Workspace:       true,
 					WorkspaceTarget: verStr,
 				})
-			case strings.HasPrefix(lower, "file:"),
-				strings.HasPrefix(lower, "patch:"),
-				strings.HasPrefix(lower, "http:"),
-				strings.HasPrefix(lower, "https:"),
-				strings.HasPrefix(lower, "git+"),
-				strings.HasPrefix(lower, "github:"):
+			case isPnpmNonRegistryImporterSpec(verStr):
 				entries = append(entries, lockEntry{
 					Package:   name,
 					Version:   verStr,
@@ -770,7 +767,7 @@ func parsePnpmLockEntries(data []byte) ([]lockEntry, map[string]any, error) {
 					rawVer = strings.TrimSpace(s)
 				}
 			}
-			if rawVer == "" || isNPMNonRegistrySpec(rawVer) {
+			if rawVer == "" || strings.HasPrefix(strings.ToLower(rawVer), "link:") || isPnpmNonRegistryImporterSpec(rawVer) {
 				continue
 			}
 			cleanVer := stripPnpmVersionSuffix(rawVer)
@@ -883,9 +880,34 @@ type yarnBlock struct {
 	checksum   string
 }
 
-func parseYarnLockEntries(data []byte) ([]lockEntry, yarnLockMeta, error) {
-	if len(bytesTrimSpace(data)) == 0 {
-		return nil, yarnLockMeta{}, nil
+func isPnpmNonRegistryImporterSpec(spec string) bool {
+	lower := strings.ToLower(strings.TrimSpace(spec))
+	for _, prefix := range []string{
+		"npm:",
+		"git+",
+		"git:",
+		"github:",
+		"gitlab:",
+		"bitbucket:",
+		"file:",
+		"http:",
+		"https:",
+		"workspace:",
+		"catalog:",
+		"patch:",
+		"portal:",
+		"exec:",
+	} {
+		if strings.HasPrefix(lower, prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func parseYarnLockEntries(data []byte) ([]lockEntry, yarnLockMeta) {
+	if len(bytes.TrimSpace(data)) == 0 {
+		return nil, yarnLockMeta{}
 	}
 
 	lines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
@@ -973,7 +995,7 @@ func parseYarnLockEntries(data []byte) ([]lockEntry, yarnLockMeta, error) {
 		}
 		entries = append(entries, parseYarnClassicBlock(block)...)
 	}
-	return entries, meta, nil
+	return entries, meta
 }
 
 func parseYarnKV(trimmed string) (string, string, bool) {
