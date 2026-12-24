@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"reflect"
 	"sort"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
 )
 
-func extractNPMChanges(changes []FileChange) Result {
+func extractNPMChanges(changes []FileChange, otherInstallHooks map[string]bool) Result {
 	if len(changes) == 0 {
 		return Result{}
 	}
@@ -76,6 +77,13 @@ func extractNPMChanges(changes []FileChange) Result {
 				})
 			}
 		}
+
+		// Flag rejected package.json scripts changes (changed install-time hooks,
+		// scripts edits while a local or other repo package.json install-time hook
+		// is present, malformed scripts, or script commands that look like
+		// package/code fetches) even when paired with an otherwise clean upgrade.
+		_, scriptIssues := validatePackageJSONScriptsChange(mf.Path, baseDoc.raw, headDoc.raw, otherInstallHooks[mf.Path])
+		result.Issues = append(result.Issues, scriptIssues...)
 
 		nearbyUpgrades := nearestDirMatchSlice(path.Dir(mf.Path), lockUpgradesByDir)
 		lockByPkg := map[string][]Upgrade{}
@@ -209,6 +217,97 @@ func extractNPMChanges(changes []FileChange) Result {
 type packageJSONDoc struct {
 	raw  map[string]any
 	deps map[string]string
+}
+
+func isNPMInstallTimeHook(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "preinstall", "install", "postinstall",
+		"preprepare", "prepare", "postprepare",
+		"prepublish",
+		"dependencies", "predependencies", "postdependencies",
+		"pnpm:devpreinstall":
+		return true
+	default:
+		return false
+	}
+}
+
+// validatePackageJSONScriptsChange is the single source of truth for package.json
+// scripts checks shared by both extractNPMChanges and benignOnly so adding a
+// dependency upgrade can never weaken a rejected scripts edit.
+func validatePackageJSONScriptsChange(filePath string, baseRaw map[string]any, headRaw map[string]any, otherHasInstallHook bool) (changed bool, issues []Issue) {
+	baseScriptsRaw, baseHas := baseRaw["scripts"]
+	headScriptsRaw, headHas := headRaw["scripts"]
+	if !baseHas && !headHas {
+		return false, nil
+	}
+	if baseHas == headHas && reflect.DeepEqual(baseScriptsRaw, headScriptsRaw) {
+		return false, nil
+	}
+
+	baseScripts, baseOK := parseStrictStringMap(baseScriptsRaw, baseHas)
+	headScripts, headOK := parseStrictStringMap(headScriptsRaw, headHas)
+	if !baseOK || !headOK {
+		return true, []Issue{{
+			Ecosystem: "npm",
+			File:      filePath,
+			Message:   fmt.Sprintf("package.json \"scripts\" section is malformed in %s", filePath),
+		}}
+	}
+
+	for _, name := range unionMapKeys(baseScripts, headScripts) {
+		if !isNPMInstallTimeHook(name) {
+			continue
+		}
+		bVal, inBase := baseScripts[name]
+		hVal, inHead := headScripts[name]
+		if inBase != inHead || bVal != hVal {
+			issues = append(issues, Issue{
+				Ecosystem: "npm",
+				File:      filePath,
+				Message:   fmt.Sprintf("package.json install-time lifecycle script %q changed in %s", name, filePath),
+			})
+			continue
+		}
+		if isExemptUnchangedHuskyPrepare(name, bVal, hVal) {
+			continue
+		}
+		issues = append(issues, Issue{
+			Ecosystem: "npm",
+			File:      filePath,
+			Message:   fmt.Sprintf("package.json \"scripts\" changed while install-time lifecycle script %q is present in %s", name, filePath),
+		})
+	}
+
+	if otherHasInstallHook {
+		issues = append(issues, Issue{
+			Ecosystem: "npm",
+			File:      filePath,
+			Message:   fmt.Sprintf("package.json \"scripts\" changed in %s while another package.json in the repository defines an install-time lifecycle script", filePath),
+		})
+	}
+
+	for _, name := range unionMapKeys(baseScripts, headScripts) {
+		if isNPMInstallTimeHook(name) {
+			continue
+		}
+		hVal, inHead := headScripts[name]
+		if !inHead {
+			continue
+		}
+		if bVal, inBase := baseScripts[name]; inBase && bVal == hVal {
+			continue
+		}
+		if scriptLooksLikeCodeFetch(hVal) {
+			issues = append(issues, Issue{
+				Ecosystem: "npm",
+				File:      filePath,
+				Message:   fmt.Sprintf("package.json script %q in %s may fetch external packages or remote code", name, filePath),
+			})
+		}
+	}
+
+	return true, issues
 }
 
 func parsePackageJSONDoc(data []byte) (packageJSONDoc, error) {
