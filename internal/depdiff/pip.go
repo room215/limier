@@ -8,11 +8,16 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	toml "github.com/pelletier/go-toml/v2"
 )
 
-var pep508ReqPattern = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^]]+\])?\s*(.*)$`)
+var (
+	pep508ReqPattern = regexp.MustCompile(`^([A-Za-z0-9][A-Za-z0-9._-]*)(\[[^]]+\])?\s*(.*)$`)
+	pep263CodingRe   = regexp.MustCompile(`coding[:=]\s*([-\w.]+)`)
+)
 
 type pipDepSpec struct {
 	name        string
@@ -68,9 +73,9 @@ func extractPIPChanges(changes []FileChange) Result {
 		switch c.kind {
 		case "requirements_txt":
 			var baseDash, headDash []string
-			baseDeps, baseDash = parseRequirementsTXT(mf.BaseContent)
-			headDeps, headDash = parseRequirementsTXT(mf.HeadContent)
-			if !stringSlicesEqual(baseDash, headDash) {
+			baseDeps, baseDash, baseErr = parseRequirementsTXT(mf.BaseContent)
+			headDeps, headDash, headErr = parseRequirementsTXT(mf.HeadContent)
+			if baseErr == nil && headErr == nil && !stringSlicesEqual(baseDash, headDash) {
 				metaIssues = append(metaIssues, Issue{
 					Ecosystem: "pip",
 					File:      mf.Path,
@@ -334,28 +339,39 @@ func diffPipSpecSlices(baseSpecs []pipDepSpec, headSpecs []pipDepSpec) (baseOnly
 	return baseOnly, headOnly
 }
 
-func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string) {
-	if len(bytes.TrimSpace(data)) == 0 {
-		return map[string][]pipDepSpec{}, nil
+func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string, error) {
+	if len(data) == 0 {
+		return map[string][]pipDepSpec{}, nil, nil
 	}
 
-	rawLines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	decoded, err := validateRequirementsUTF8(data)
+	if err != nil {
+		return nil, nil, err
+	}
+	if strings.TrimFunc(decoded, isPythonSpace) == "" {
+		return map[string][]pipDepSpec{}, nil, nil
+	}
+
+	rawLines := splitPythonLines(decoded)
 	var logicalLines []string
 	var buf strings.Builder
 	for _, line := range rawLines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasSuffix(trimmed, `\`) {
-			buf.WriteString(strings.TrimSpace(strings.TrimSuffix(trimmed, `\`)))
-			buf.WriteByte(' ')
+		if !strings.HasSuffix(line, `\`) || isFullLineComment(line) {
+			if isFullLineComment(line) {
+				// Match pip's join_lines: a full-line comment terminates any pending
+				// continuation and never absorbs the following line, even if it ends in '\'.
+				line = " " + line
+			}
+			if buf.Len() > 0 {
+				buf.WriteString(line)
+				logicalLines = append(logicalLines, buf.String())
+				buf.Reset()
+			} else {
+				logicalLines = append(logicalLines, line)
+			}
 			continue
 		}
-		if buf.Len() > 0 {
-			buf.WriteString(trimmed)
-			logicalLines = append(logicalLines, buf.String())
-			buf.Reset()
-		} else {
-			logicalLines = append(logicalLines, trimmed)
-		}
+		buf.WriteString(strings.Trim(line, `\`))
 	}
 	if buf.Len() > 0 {
 		logicalLines = append(logicalLines, buf.String())
@@ -366,13 +382,14 @@ func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string) {
 
 	for _, line := range logicalLines {
 		line = stripInlineHashComment(line)
-		line = strings.TrimSpace(line)
+		line = strings.TrimFunc(line, isPythonSpace)
 		if line == "" {
 			continue
 		}
-		// Allowlist approach for '-' lines: record ALL changed '-' lines (including -r, -c, -e, -i, --index-url, --no-binary, --config-settings).
+		// Allowlist approach for '-' lines: record ALL changed '-' lines in order
+		// (including -r, -c, -e, -i, --index-url, --no-binary, --only-binary, --config-settings).
 		if strings.HasPrefix(line, "-") {
-			dashLines = append(dashLines, strings.Join(strings.Fields(line), " "))
+			dashLines = append(dashLines, strings.Join(strings.FieldsFunc(line, isPythonSpace), " "))
 			continue
 		}
 
@@ -396,15 +413,115 @@ func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string) {
 		deps[key] = append(deps[key], spec)
 	}
 
-	sort.Strings(dashLines)
-	return deps, dashLines
+	return deps, dashLines, nil
+}
+
+// validateRequirementsUTF8 enforces UTF-8 decoding aligned with pip's _decode_req_file:
+// strip a UTF-8 BOM, reject UTF-16/UTF-32 BOMs, reject invalid UTF-8 bytes, and reject
+// non-UTF-8 PEP 263 coding declarations in the first two lines.
+func validateRequirementsUTF8(data []byte) (string, error) {
+	switch {
+	case bytes.HasPrefix(data, []byte{0xef, 0xbb, 0xbf}):
+		data = data[3:]
+	case bytes.HasPrefix(data, []byte{0xff, 0xfe, 0x00, 0x00}),
+		bytes.HasPrefix(data, []byte{0x00, 0x00, 0xfe, 0xff}),
+		bytes.HasPrefix(data, []byte{0xff, 0xfe}),
+		bytes.HasPrefix(data, []byte{0xfe, 0xff}):
+		return "", fmt.Errorf("non-UTF-8 BOM in requirements file is not supported")
+	}
+
+	if !utf8.Valid(data) {
+		return "", fmt.Errorf("requirements file contains invalid UTF-8 bytes")
+	}
+
+	text := string(data)
+	// Check first two lines using both LF-splitting (pip's exact split(b"\n")[:2])
+	// and Python splitlines() so a non-UTF-8 coding comment cannot hide behind \r/\f.
+	checkCodingLines := func(lines []string) error {
+		limit := len(lines)
+		if limit > 2 {
+			limit = 2
+		}
+		for _, line := range lines[:limit] {
+			if !isFullLineComment(line) {
+				continue
+			}
+			m := pep263CodingRe.FindStringSubmatch(line)
+			if len(m) < 2 {
+				continue
+			}
+			if !isUTF8CodingName(m[1]) {
+				return fmt.Errorf("non-UTF-8 encoding declaration %q in requirements file is not supported", m[1])
+			}
+		}
+		return nil
+	}
+	if err := checkCodingLines(strings.SplitN(text, "\n", 3)); err != nil {
+		return "", err
+	}
+	if err := checkCodingLines(splitPythonLines(text)); err != nil {
+		return "", err
+	}
+
+	return text, nil
+}
+
+func isUTF8CodingName(name string) bool {
+	normalized := strings.ToLower(strings.TrimSpace(name))
+	switch normalized {
+	case "utf-8", "utf_8", "utf8":
+		return true
+	default:
+		return false
+	}
+}
+
+func splitPythonLines(s string) []string {
+	var lines []string
+	start := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if isPythonLineBreak(r) {
+			lines = append(lines, s[start:i])
+			i += size
+			if r == '\r' && i < len(s) && s[i] == '\n' {
+				i++
+			}
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		lines = append(lines, s[start:])
+	}
+	return lines
+}
+
+func isPythonLineBreak(r rune) bool {
+	switch r {
+	case '\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029':
+		return true
+	default:
+		return false
+	}
+}
+
+func isPythonSpace(r rune) bool {
+	return unicode.IsSpace(r) || (r >= '\x1c' && r <= '\x1f')
+}
+
+func isFullLineComment(line string) bool {
+	return strings.HasPrefix(strings.TrimLeftFunc(line, isPythonSpace), "#")
 }
 
 func stripInlineHashComment(line string) string {
-	for i := 0; i < len(line); i++ {
-		if line[i] == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+	prevSpace := true
+	for i, r := range line {
+		if r == '#' && prevSpace {
 			return line[:i]
 		}
+		prevSpace = isPythonSpace(r)
 	}
 	return line
 }
