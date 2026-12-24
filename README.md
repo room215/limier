@@ -51,7 +51,7 @@ The script writes:
 For pull request dependency review, use the packaged action after checking out the repository:
 
 ```yaml
-- uses: actions/checkout@v6
+- uses: actions/checkout@v7
 
 - uses: room215/limier-action@v2
 ```

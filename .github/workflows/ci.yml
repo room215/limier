@@ -15,14 +15,14 @@ permissions:
 
 jobs:
   test:
-    runs-on: ubuntu-24.04
+    runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -50,10 +50,10 @@ jobs:
     timeout-minutes: 15
     steps:
       - name: Check out repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@v7
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -72,7 +72,7 @@ jobs:
           sudo bpftrace --info
 
       - name: Pull smoke-test image
-        run: docker pull alpine:3.20
+        run: docker pull alpine:3.25
 
       - name: Build CLI and eBPF integration tests
         run: |
@@ -180,7 +180,7 @@ jobs:
           version: 1
           name: e2e in-process exfil detection
           repeats: 2
-          image: node:22
+          image: node:26
           workdir: /workspace
           network:
             mode: default

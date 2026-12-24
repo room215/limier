@@ -34,7 +34,7 @@ func (npmAdapter) Ecosystem() string {
 }
 
 func (npmAdapter) DefaultImage() string {
-	return "node:22"
+	return "node:26"
 }
 
 func (npmAdapter) PrepareWorkspace(_ context.Context, workspace string, spec adapter.DependencySpec) (adapter.PreparedWorkspace, error) {

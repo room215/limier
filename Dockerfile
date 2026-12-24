@@ -1,9 +1,9 @@
-# syntax=docker/dockerfile:1.7
+# syntax=docker/dockerfile:1.29
 
 # Keep default aligned with go.mod; release.yml overrides this from go.mod.
-ARG GO_VERSION=1.26.2
-ARG DOCKER_CLI_IMAGE=docker:28-cli
-ARG DISTROLESS_IMAGE=gcr.io/distroless/static-debian12:nonroot
+ARG GO_VERSION=1.27.5
+ARG DOCKER_CLI_IMAGE=docker:29-cli
+ARG DISTROLESS_IMAGE=gcr.io/distroless/static-debian13:nonroot
 
 FROM --platform=$BUILDPLATFORM golang:${GO_VERSION} AS build
 ARG TARGETOS

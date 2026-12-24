@@ -15,7 +15,7 @@ import (
 
 const (
 	ebpfIntegrationEnv   = "LIMIER_EBPF_INTEGRATION"
-	ebpfIntegrationImage = "alpine:3.20"
+	ebpfIntegrationImage = "alpine:3.25"
 	ebpfSmokeMarker      = "LIMIER_EBPF_SMOKE"
 )
 

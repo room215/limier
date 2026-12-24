@@ -58,7 +58,7 @@ func TestDynamicFakeExploitScenarioBlocksCandidate(t *testing.T) {
 		FixturePath:      fixturePath,
 		PackageName:      "fake-package",
 		Scenario:         manifest,
-		Image:            "alpine:3.20",
+		Image:            "alpine:3.25",
 		EvidenceRoot:     evidenceRoot,
 		Adapter:          testAdapter,
 		CollectorFactory: testCollector,
@@ -80,7 +80,7 @@ func TestDynamicFakeExploitScenarioBlocksCandidate(t *testing.T) {
 		FixturePath:      fixturePath,
 		PackageName:      "fake-package",
 		Scenario:         manifest,
-		Image:            "alpine:3.20",
+		Image:            "alpine:3.25",
 		EvidenceRoot:     evidenceRoot,
 		Adapter:          testAdapter,
 		CollectorFactory: testCollector,
@@ -129,7 +129,7 @@ func (dynamicFixtureAdapter) Ecosystem() string {
 }
 
 func (dynamicFixtureAdapter) DefaultImage() string {
-	return "alpine:3.20"
+	return "alpine:3.25"
 }
 
 func (dynamicFixtureAdapter) PrepareWorkspace(context.Context, string, adapter.DependencySpec) (adapter.PreparedWorkspace, error) {

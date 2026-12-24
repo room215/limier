@@ -172,7 +172,7 @@ func TestLoadNormalizesWhitespaceAndRejectsFlagImage(t *testing.T) {
 	manifest, err := Load(writeScenario(t, `
 version: 1
 name: "  demo  "
-image: "  node:22  "
+image: "  node:26  "
 workdir: "  /app  "
 network:
   mode: " NONE "
@@ -186,7 +186,7 @@ steps:
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
-	if manifest.Name != "demo" || manifest.Image != "node:22" || manifest.Workdir != "/app" || manifest.Network.Mode != "none" {
+	if manifest.Name != "demo" || manifest.Image != "node:26" || manifest.Workdir != "/app" || manifest.Network.Mode != "none" {
 		t.Fatalf("normalized manifest = %#v, want trimmed fields", manifest)
 	}
 	if manifest.Steps[0].Name != "install" || manifest.Steps[0].Run != "install" {

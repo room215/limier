@@ -143,7 +143,7 @@ func TestAdaptersConformToSharedContract(t *testing.T) {
 			writeInstalled: func(t *testing.T, workspace string) {
 				t.Helper()
 
-				metadataPath := filepath.Join(workspace, ".limier-venv", "lib", "python3.12", "site-packages", "requests-2.32.0.dist-info", "METADATA")
+				metadataPath := filepath.Join(workspace, ".limier-venv", "lib", "python3.15", "site-packages", "requests-2.32.0.dist-info", "METADATA")
 				writeTextFile(t, metadataPath, "Name: requests\nVersion: 2.32.0\n")
 			},
 			expectedInstalled: "2.32.0",

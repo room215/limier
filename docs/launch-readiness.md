@@ -33,7 +33,7 @@ Current cases:
 ## Launch Checklist
 
 - Docker lifecycle commands now capture bounded output instead of buffering unbounded create, start, and remove output in memory.
-- CI examples point at real repository assets and use Go 1.26-compatible provisioning.
+- CI examples point at real repository assets and use Go 1.27-compatible provisioning.
 - The repository ships real `fixtures/`, `scenarios/`, and `rules/` directories.
 - The validation corpus covers `good_to_go`, `needs_review`, `block`, and `rerun`.
 - Default rules are shaped around suspicious dependency behavior, including new process execution, outbound network connections, sensitive file access, and install-time drift.

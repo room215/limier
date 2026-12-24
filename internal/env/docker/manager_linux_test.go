@@ -43,7 +43,7 @@ func TestManagerRunUsesStepScopedCollectorEvents(t *testing.T) {
 	result, err := Manager{binary: binary}.Run(context.Background(), RunRequest{
 		Side:      "candidate",
 		RunIndex:  1,
-		Image:     "alpine:3.20",
+		Image:     "alpine:3.25",
 		Workdir:   "/workspace",
 		Workspace: t.TempDir(),
 		Steps: []Step{
@@ -99,7 +99,7 @@ func TestManagerRunSyncsBetweenStepsAndSkipsEmptyStepOnEarlyCollectorFailure(t *
 	res, err := Manager{binary: binary}.Run(context.Background(), RunRequest{
 		Side:      "candidate",
 		RunIndex:  1,
-		Image:     "alpine:3.20",
+		Image:     "alpine:3.25",
 		Workdir:   "/workspace",
 		Workspace: t.TempDir(),
 		Steps: []Step{
@@ -123,7 +123,7 @@ func TestManagerRunSyncsBetweenStepsAndSkipsEmptyStepOnEarlyCollectorFailure(t *
 	failRes, err := Manager{binary: binary}.Run(context.Background(), RunRequest{
 		Side:      "candidate",
 		RunIndex:  1,
-		Image:     "alpine:3.20",
+		Image:     "alpine:3.25",
 		Workdir:   "/workspace",
 		Workspace: t.TempDir(),
 		Steps: []Step{

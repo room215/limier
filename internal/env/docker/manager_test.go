@@ -74,7 +74,7 @@ func TestManagerLifecycleCommandsUseTimeouts(t *testing.T) {
 	}
 
 	request := RunRequest{
-		Image:       "alpine:3.20",
+		Image:       "alpine:3.25",
 		Workdir:     "/workspace",
 		Workspace:   t.TempDir(),
 		EvidenceDir: t.TempDir(),
@@ -165,7 +165,7 @@ func TestRunContainerRejectsMountsWithColon(t *testing.T) {
 
 	manager := Manager{binary: filepath.Join(t.TempDir(), "missing-docker")}
 	request := RunRequest{
-		Image:     "alpine:3.20",
+		Image:     "alpine:3.25",
 		Workdir:   "/workspace",
 		Workspace: t.TempDir(),
 		Mounts: []Mount{
