@@ -295,14 +295,28 @@ func inspectPackageJSONMeta(data []byte) (hasBlockingHook bool, depNames []strin
 			if name != "" {
 				seenDeps[name] = struct{}{}
 			}
-			if spec, isStr := rawSpec.(string); isStr && strings.HasPrefix(strings.TrimSpace(spec), "npm:") {
-				if aliasedName, _, okAlias := splitNPMAliasSpec(spec); okAlias && strings.TrimSpace(aliasedName) != "" {
-					seenDeps[strings.TrimSpace(aliasedName)] = struct{}{}
+			if spec, isStr := rawSpec.(string); isStr {
+				trimmedSpec := strings.TrimSpace(spec)
+				if strings.HasPrefix(trimmedSpec, "npm:") {
+					if aliasedName, _, okAlias := splitNPMAliasSpec(trimmedSpec); okAlias && strings.TrimSpace(aliasedName) != "" {
+						seenDeps[strings.TrimSpace(aliasedName)] = struct{}{}
+					} else if rest := strings.TrimSpace(strings.TrimPrefix(trimmedSpec, "npm:")); rest != "" {
+						seenDeps[rest] = struct{}{}
+					}
 				}
 			}
 		}
 	}
 	return hasBlockingHook, sortedKeys(seenDeps), true
+}
+
+func packageJSONHasWorkspaces(data []byte) bool {
+	doc, ok := decodeJSONObject(data)
+	if !ok {
+		return true
+	}
+	ws, has := doc["workspaces"]
+	return has && ws != nil
 }
 
 func extractPackageJSONName(data []byte) string {

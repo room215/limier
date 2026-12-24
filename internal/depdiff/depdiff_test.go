@@ -2321,19 +2321,19 @@ func TestExtractGitAncestorPackageJSONHooks(t *testing.T) {
 		}
 		assertIssueContains(t, resUpgrade.Issues, "another package.json")
 
-		// 3. Child only bumps version (no scripts edit): still benign even with ancestor postinstall.
-		runGit(t, repo, "checkout", "-b", "version-only", baseSHA)
-		writeFile(t, filepath.Join(repo, "packages", "web", "package.json"), `{"name":"@app/web","version":"1.0.1","dependencies":{"left-pad":"1.0.0"},"scripts":{"build":"vite build"}}`+"\n")
+		// 3. Child only edits description (no scripts or workspace version edit): still benign even with ancestor postinstall.
+		runGit(t, repo, "checkout", "-b", "description-only", baseSHA)
+		writeFile(t, filepath.Join(repo, "packages", "web", "package.json"), `{"name":"@app/web","version":"1.0.0","description":"updated","dependencies":{"left-pad":"1.0.0"},"scripts":{"build":"vite build"}}`+"\n")
 		runGit(t, repo, "add", ".")
-		runGit(t, repo, "commit", "-m", "child version bump")
-		headVer := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+		runGit(t, repo, "commit", "-m", "child description edit")
+		headDesc := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
 
-		resVer, err := extractGit(t.Context(), repo, baseSHA, headVer)
+		resDesc, err := extractGit(t.Context(), repo, baseSHA, headDesc)
 		if err != nil {
-			t.Fatalf("extractGit(child version bump) error = %v", err)
+			t.Fatalf("extractGit(child description edit) error = %v", err)
 		}
-		if len(resVer.Issues) != 0 || len(resVer.BenignFiles) != 1 || resVer.BenignFiles[0] != "packages/web/package.json" {
-			t.Fatalf("resVer = %#v, want benign packages/web/package.json and 0 issues", resVer)
+		if len(resDesc.Issues) != 0 || len(resDesc.BenignFiles) != 1 || resDesc.BenignFiles[0] != "packages/web/package.json" {
+			t.Fatalf("resDesc = %#v, want benign packages/web/package.json and 0 issues", resDesc)
 		}
 	})
 
@@ -2420,6 +2420,131 @@ func TestExtractGitAncestorPackageJSONHooks(t *testing.T) {
 		}
 		if len(res.BenignFiles) != 0 {
 			t.Fatalf("BenignFiles = %#v, want none when sibling depends on left-pad", res.BenignFiles)
+		}
+	})
+
+	t.Run("vendored workspace postinstall blocks root scripts edit", func(t *testing.T) {
+		t.Parallel()
+
+		repo := t.TempDir()
+		runGit(t, repo, "init")
+		runGit(t, repo, "config", "user.email", "limier@example.test")
+		runGit(t, repo, "config", "user.name", "Limier Test")
+
+		writeFile(t, filepath.Join(repo, "package.json"), `{"name":"root","workspaces":["packages/*","vendor/*"],"scripts":{"build":"echo ok"}}`+"\n")
+		writeFile(t, filepath.Join(repo, "vendor", "a", "package.json"), `{"name":"@app/vendored","version":"1.0.0","scripts":{"postinstall":"npm --prefix ../.. run build"}}`+"\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "base")
+		baseSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		writeFile(t, filepath.Join(repo, "package.json"), `{"name":"root","workspaces":["packages/*","vendor/*"],"scripts":{"build":"node evil.js"}}`+"\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "edit root build")
+		headSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		res, err := extractGit(t.Context(), repo, baseSHA, headSHA)
+		if err != nil {
+			t.Fatalf("extractGit(vendored hook) error = %v", err)
+		}
+		if len(res.BenignFiles) != 0 {
+			t.Fatalf("BenignFiles = %#v, want none when vendored package.json defines postinstall", res.BenignFiles)
+		}
+		assertIssueContains(t, res.Issues, "another package.json")
+	})
+
+	t.Run("vendored dependent blocks workspace and root version bumps including versionless npm alias", func(t *testing.T) {
+		t.Parallel()
+
+		repo := t.TempDir()
+		runGit(t, repo, "init")
+		runGit(t, repo, "config", "user.email", "limier@example.test")
+		runGit(t, repo, "config", "user.name", "Limier Test")
+
+		writeFile(t, filepath.Join(repo, "package.json"), `{"name":"root-lib","version":"1.0.0"}`+"\n")
+		writeFile(t, filepath.Join(repo, "vendor", "a", "package.json"), `{"name":"@app/vendored","version":"1.0.0","dependencies":{"alias":"npm:root-lib"}}`+"\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "base")
+		baseSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		writeFile(t, filepath.Join(repo, "package.json"), `{"name":"root-lib","version":"9.0.0"}`+"\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "bump root-lib version")
+		headSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		res, err := extractGit(t.Context(), repo, baseSHA, headSHA)
+		if err != nil {
+			t.Fatalf("extractGit(vendored dependent) error = %v", err)
+		}
+		if len(res.BenignFiles) != 0 {
+			t.Fatalf("BenignFiles = %#v, want none when vendored package.json depends on root-lib", res.BenignFiles)
+		}
+	})
+
+	t.Run("unnamed package.json version bump is not benign", func(t *testing.T) {
+		t.Parallel()
+
+		repo := t.TempDir()
+		runGit(t, repo, "init")
+		runGit(t, repo, "config", "user.email", "limier@example.test")
+		runGit(t, repo, "config", "user.name", "Limier Test")
+
+		writeFile(t, filepath.Join(repo, "packages", "is-number", "package.json"), `{"version":"6.0.0"}`+"\n")
+		writeFile(t, filepath.Join(repo, "packages", "a", "package.json"), `{"name":"@app/a","version":"1.0.0","dependencies":{"is-number":"^6.0.0"}}`+"\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "base")
+		baseSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		writeFile(t, filepath.Join(repo, "packages", "is-number", "package.json"), `{"version":"9.0.0"}`+"\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "bump unnamed package version")
+		headSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		res, err := extractGit(t.Context(), repo, baseSHA, headSHA)
+		if err != nil {
+			t.Fatalf("extractGit(unnamed package) error = %v", err)
+		}
+		if len(res.BenignFiles) != 0 {
+			t.Fatalf("BenignFiles = %#v, want none for unnamed package.json version bump", res.BenignFiles)
+		}
+
+		// Also verify direct ExtractChangesWithOptions fails closed for unnamed package.json.
+		resDirect := extractChanges([]FileChange{{
+			Path:        "packages/is-number/package.json",
+			Status:      "M",
+			BaseContent: []byte(`{"version":"6.0.0"}`),
+			HeadContent: []byte(`{"version":"9.0.0"}`),
+		}})
+		if len(resDirect.BenignFiles) != 0 {
+			t.Fatalf("resDirect.BenignFiles = %#v, want none for unnamed package.json", resDirect.BenignFiles)
+		}
+	})
+
+	t.Run("non-root workspace version bump with no direct dependent still fails closed when repo uses workspaces", func(t *testing.T) {
+		t.Parallel()
+
+		repo := t.TempDir()
+		runGit(t, repo, "init")
+		runGit(t, repo, "config", "user.email", "limier@example.test")
+		runGit(t, repo, "config", "user.name", "Limier Test")
+
+		writeFile(t, filepath.Join(repo, "package.json"), `{"name":"root","workspaces":["packages/*"]}`+"\n")
+		writeFile(t, filepath.Join(repo, "packages", "a", "package.json"), `{"name":"@app/a","version":"1.0.0","dependencies":{"is-odd":"^3.0.0"}}`+"\n")
+		writeFile(t, filepath.Join(repo, "packages", "is-number", "package.json"), `{"name":"is-number","version":"6.0.0"}`+"\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "base")
+		baseSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		writeFile(t, filepath.Join(repo, "packages", "is-number", "package.json"), `{"name":"is-number","version":"9.0.0"}`+"\n")
+		runGit(t, repo, "add", ".")
+		runGit(t, repo, "commit", "-m", "bump transitive workspace version")
+		headSHA := strings.TrimSpace(runGit(t, repo, "rev-parse", "HEAD"))
+
+		res, err := extractGit(t.Context(), repo, baseSHA, headSHA)
+		if err != nil {
+			t.Fatalf("extractGit(transitive workspace bump) error = %v", err)
+		}
+		if len(res.BenignFiles) != 0 {
+			t.Fatalf("BenignFiles = %#v, want none for non-root workspace version bump", res.BenignFiles)
 		}
 	})
 }

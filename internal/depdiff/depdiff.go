@@ -439,11 +439,24 @@ type gitPackageJSONMeta struct {
 	unreadable      bool
 }
 
-// inspectGitNPMRepoContext scans all tracked package.json files at baseSHA and
-// headSHA whenever any package.json changed in the diff so cross-package
-// install-time hooks (ancestors, children, siblings) and workspace dependency
-// references (which make local version bumps unsafe under `npm install`) both
-// fail closed.
+type parsedPkgJSONBlob struct {
+	hasBlockingHook bool
+	hasWorkspaces   bool
+	depNames        []string
+	valid           bool
+}
+
+func isTrackedRepoPackageJSON(cleanPath string) bool {
+	if path.Base(cleanPath) != "package.json" {
+		return false
+	}
+	return cleanPath != ".limier" && !strings.HasPrefix(cleanPath, ".limier/")
+}
+
+// inspectGitNPMRepoContext scans all tracked package.json files (including under
+// vendored paths, excluding only .limier/) at baseSHA and headSHA whenever any
+// package.json changed in the diff so cross-package install-time hooks and
+// workspace version bumps (direct, unnamed, or transitive) fail closed.
 func inspectGitNPMRepoContext(ctx context.Context, absRepoDir string, baseSHA string, headSHA string, changes []FileChange) npmRepoContext {
 	var changedPkgJSONs []FileChange
 	for _, ch := range changes {
@@ -456,6 +469,8 @@ func inspectGitNPMRepoContext(ctx context.Context, absRepoDir string, baseSHA st
 	}
 
 	byPath := map[string]gitPackageJSONMeta{}
+	blobCache := map[string]parsedPkgJSONBlob{}
+	repoHasWorkspaces := false
 	listFailed := false
 
 	scanCommit := func(commitRef string) {
@@ -479,10 +494,14 @@ func inspectGitNPMRepoContext(ctx context.Context, absRepoDir string, baseSHA st
 			if !ok {
 				continue
 			}
-			if classifyFilePath(entryPath).kind != "package_json" {
+			cleanPath := normalizeRepoRel(entryPath)
+			if path.Base(cleanPath) == "pnpm-workspace.yaml" && !strings.HasPrefix(cleanPath, ".limier/") {
+				repoHasWorkspaces = true
 				continue
 			}
-			cleanPath := normalizeRepoRel(entryPath)
+			if !isTrackedRepoPackageJSON(cleanPath) {
+				continue
+			}
 			cur := byPath[cleanPath]
 
 			fields := strings.Fields(metaStr)
@@ -492,22 +511,35 @@ func inspectGitNPMRepoContext(ctx context.Context, absRepoDir string, baseSHA st
 				byPath[cleanPath] = cur
 				continue
 			}
-			content, err := gitCatFileBlob(ctx, absRepoDir, fields[2])
-			if err != nil {
+			blobHash := fields[2]
+			parsed, cached := blobCache[blobHash]
+			if !cached {
+				content, err := gitCatFileBlob(ctx, absRepoDir, blobHash)
+				if err != nil {
+					parsed = parsedPkgJSONBlob{hasBlockingHook: true, valid: false}
+				} else {
+					hasHook, depNames, valid := inspectPackageJSONMeta(content)
+					parsed = parsedPkgJSONBlob{
+						hasBlockingHook: hasHook,
+						hasWorkspaces:   packageJSONHasWorkspaces(content),
+						depNames:        depNames,
+						valid:           valid,
+					}
+				}
+				blobCache[blobHash] = parsed
+			}
+
+			if !parsed.valid {
 				cur.hasBlockingHook = true
 				cur.unreadable = true
-				byPath[cleanPath] = cur
-				continue
 			}
-			hasHook, depNames, valid := inspectPackageJSONMeta(content)
-			if !valid {
-				cur.hasBlockingHook = true
-				cur.unreadable = true
-			}
-			if hasHook {
+			if parsed.hasBlockingHook {
 				cur.hasBlockingHook = true
 			}
-			cur.depNames = uniqueSortedStrings(append(cur.depNames, depNames...))
+			if parsed.hasWorkspaces {
+				repoHasWorkspaces = true
+			}
+			cur.depNames = uniqueSortedStrings(append(cur.depNames, parsed.depNames...))
 			byPath[cleanPath] = cur
 		}
 	}
@@ -549,14 +581,18 @@ func inspectGitNPMRepoContext(ctx context.Context, absRepoDir string, baseSHA st
 			}
 		}
 
+		// Block version bumps for non-root workspace members in workspace repos
+		// (prevents transitive dependency-confusion fetches under `npm install`)
+		// and for unnamed packages (npm falls back to the directory name).
+		baseName := extractPackageJSONName(ch.BaseContent)
+		headName := extractPackageJSONName(ch.HeadContent)
+		if baseName == "" || headName == "" || (repoHasWorkspaces && path.Dir(cleanSelf) != ".") {
+			out.dependedVersions[ch.Path] = true
+			continue
+		}
+
 		if !out.dependedVersions[ch.Path] {
-			for _, pkgName := range []string{
-				extractPackageJSONName(ch.BaseContent),
-				extractPackageJSONName(ch.HeadContent),
-			} {
-				if pkgName == "" {
-					continue
-				}
+			for _, pkgName := range []string{baseName, headName} {
 				for otherPath := range dependedBy[pkgName] {
 					if otherPath != cleanSelf {
 						out.dependedVersions[ch.Path] = true
@@ -591,16 +627,23 @@ func mergeNPMRepoContext(changes []FileChange, gitCtx npmRepoContext) npmRepoCon
 	type changedMeta struct {
 		cleanPath       string
 		hasBlockingHook bool
+		hasWorkspaces   bool
 		unreadable      bool
 		depNames        map[string]struct{}
 	}
 	var allChanged []changedMeta
+	changedHasWorkspaces := false
 	for _, ch := range changes {
-		if classifyFilePath(ch.Path).kind != "package_json" {
+		cleanPath := normalizeRepoRel(ch.Path)
+		if path.Base(cleanPath) == "pnpm-workspace.yaml" && !strings.HasPrefix(cleanPath, ".limier/") {
+			changedHasWorkspaces = true
+			continue
+		}
+		if !isTrackedRepoPackageJSON(cleanPath) {
 			continue
 		}
 		m := changedMeta{
-			cleanPath: normalizeRepoRel(ch.Path),
+			cleanPath: cleanPath,
 			depNames:  map[string]struct{}{},
 		}
 		if ch.OldMode == "120000" || ch.NewMode == "120000" {
@@ -619,6 +662,10 @@ func mergeNPMRepoContext(changes []FileChange, gitCtx npmRepoContext) npmRepoCon
 				if hasHook {
 					m.hasBlockingHook = true
 				}
+				if packageJSONHasWorkspaces(blob) {
+					m.hasWorkspaces = true
+					changedHasWorkspaces = true
+				}
 				for _, d := range deps {
 					m.depNames[d] = struct{}{}
 				}
@@ -632,9 +679,10 @@ func mergeNPMRepoContext(changes []FileChange, gitCtx npmRepoContext) npmRepoCon
 			continue
 		}
 		cleanSelf := normalizeRepoRel(ch.Path)
-		selfNames := []string{
-			extractPackageJSONName(ch.BaseContent),
-			extractPackageJSONName(ch.HeadContent),
+		baseName := extractPackageJSONName(ch.BaseContent)
+		headName := extractPackageJSONName(ch.HeadContent)
+		if baseName == "" || headName == "" || (changedHasWorkspaces && path.Dir(cleanSelf) != ".") {
+			out.dependedVersions[ch.Path] = true
 		}
 		for _, other := range allChanged {
 			if other.cleanPath == cleanSelf {
@@ -646,7 +694,7 @@ func mergeNPMRepoContext(changes []FileChange, gitCtx npmRepoContext) npmRepoCon
 			if other.unreadable {
 				out.dependedVersions[ch.Path] = true
 			}
-			for _, name := range selfNames {
+			for _, name := range []string{baseName, headName} {
 				if name != "" {
 					if _, dep := other.depNames[name]; dep {
 						out.dependedVersions[ch.Path] = true
