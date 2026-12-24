@@ -235,11 +235,11 @@ func ExtractGitWithOptions(ctx context.Context, repoDir string, baseRef string, 
 		changes = append(changes, change)
 	}
 
-	ancestorInstallHooks := detectAncestorNPMInstallHooksGit(ctx, absRepoDir, effectiveBase, headSHA, changes)
+	repoNPMCtx := inspectGitNPMRepoContext(ctx, absRepoDir, effectiveBase, headSHA, changes)
 	result := extractChangesWithContext(changes, ExtractOptions{
 		PolicyPaths:      policyPaths,
 		ExactPolicyPaths: exactPolicyPaths,
-	}, ancestorInstallHooks)
+	}, repoNPMCtx)
 	result.BaseSHA = baseSHA
 	result.HeadSHA = headSHA
 	if warning != "" {
@@ -313,18 +313,18 @@ func ReadGitRegularFile(ctx context.Context, repoDir string, commitRef string, r
 // ExtractChangesWithOptions parses base/head changes while guarding additional
 // repository-relative policy, scenario, or fixture paths.
 func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result {
-	return extractChangesWithContext(changes, opts, nil)
+	return extractChangesWithContext(changes, opts, npmRepoContext{})
 }
 
-func extractChangesWithContext(changes []FileChange, opts ExtractOptions, gitAncestorInstallHooks map[string]bool) Result {
+func extractChangesWithContext(changes []FileChange, opts ExtractOptions, gitNPMCtx npmRepoContext) Result {
 	var (
-		npmChanges           []FileChange
-		pipChanges           []FileChange
-		cargoChanges         []FileChange
-		depFilesSeen         = map[string]struct{}{}
-		benignFilesSeen      = map[string]bool{}
-		ancestorInstallHooks = mergeAncestorNPMInstallHooks(changes, gitAncestorInstallHooks)
-		result               Result
+		npmChanges      []FileChange
+		pipChanges      []FileChange
+		cargoChanges    []FileChange
+		depFilesSeen    = map[string]struct{}{}
+		benignFilesSeen = map[string]bool{}
+		npmCtx          = mergeNPMRepoContext(changes, gitNPMCtx)
+		result          Result
 	)
 	policyPaths := normalizePolicyPaths(opts.PolicyPaths, true)
 	exactPolicyPaths := normalizePolicyPaths(opts.ExactPolicyPaths, false)
@@ -376,7 +376,7 @@ func extractChangesWithContext(changes []FileChange, opts ExtractOptions, gitAnc
 				})
 			}
 		case roleManifest, roleLockfile:
-			if !policyMatched && change.Status == "M" && benignOnly(c.kind, change.BaseContent, change.HeadContent, ancestorInstallHooks[change.Path]) {
+			if !policyMatched && change.Status == "M" && benignOnly(c.kind, change.BaseContent, change.HeadContent, npmCtx.otherInstallHooks[change.Path], npmCtx.dependedVersions[change.Path]) {
 				if prev, exists := benignFilesSeen[change.Path]; !exists || prev {
 					benignFilesSeen[change.Path] = true
 				}
@@ -394,7 +394,7 @@ func extractChangesWithContext(changes []FileChange, opts ExtractOptions, gitAnc
 		}
 	}
 
-	mergeResult(&result, extractNPMChanges(npmChanges, ancestorInstallHooks))
+	mergeResult(&result, extractNPMChanges(npmChanges, npmCtx.otherInstallHooks))
 	mergeResult(&result, extractPIPChanges(pipChanges))
 	mergeResult(&result, extractCargoChanges(cargoChanges))
 
@@ -428,95 +428,230 @@ func extractChangesWithContext(changes []FileChange, opts ExtractOptions, gitAnc
 	return result
 }
 
-func ancestorPackageJSONPaths(filePath string) []string {
+func normalizeRepoRel(filePath string) string {
 	clean := path.Clean(strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/")))
-	clean = strings.TrimPrefix(clean, "./")
-	dir := path.Dir(clean)
-	if dir == "." || dir == "/" || dir == "" {
-		return nil
-	}
-	var out []string
-	for {
-		parent := path.Dir(dir)
-		if parent == dir {
-			break
-		}
-		if parent == "." {
-			out = append(out, "package.json")
-			break
-		}
-		out = append(out, path.Join(parent, "package.json"))
-		dir = parent
-	}
-	return out
+	return strings.TrimPrefix(clean, "./")
 }
 
-func detectAncestorNPMInstallHooksGit(ctx context.Context, absRepoDir string, baseSHA string, headSHA string, changes []FileChange) map[string]bool {
-	type cacheKey struct {
-		commit string
-		path   string
-	}
-	cache := map[cacheKey]bool{}
-	checkCommitAncestor := func(commit string, ancestorPath string) bool {
-		k := cacheKey{commit: commit, path: ancestorPath}
-		if v, ok := cache[k]; ok {
-			return v
-		}
-		data, exists, err := ReadGitRegularFile(ctx, absRepoDir, commit, ancestorPath)
-		hasHook := false
-		if err != nil {
-			// Fail closed if an ancestor package.json is a symlink or cannot be read.
-			hasHook = true
-		} else if exists {
-			hasHook = packageJSONDocHasBlockingInstallHook(data)
-		}
-		cache[k] = hasHook
-		return hasHook
-	}
-
-	out := map[string]bool{}
-	for _, change := range changes {
-		if classifyFilePath(change.Path).kind != "package_json" {
-			continue
-		}
-		for _, anc := range ancestorPackageJSONPaths(change.Path) {
-			if checkCommitAncestor(headSHA, anc) || checkCommitAncestor(baseSHA, anc) {
-				out[change.Path] = true
-				break
-			}
-		}
-	}
-	return out
+type gitPackageJSONMeta struct {
+	hasBlockingHook bool
+	depNames        []string
+	unreadable      bool
 }
 
-func mergeAncestorNPMInstallHooks(changes []FileChange, gitHooks map[string]bool) map[string]bool {
-	out := make(map[string]bool, len(gitHooks))
-	for k, v := range gitHooks {
-		if v {
-			out[k] = true
-		}
-	}
-	changedPkgJSON := map[string]FileChange{}
+// inspectGitNPMRepoContext scans all tracked package.json files at baseSHA and
+// headSHA whenever any package.json changed in the diff so cross-package
+// install-time hooks (ancestors, children, siblings) and workspace dependency
+// references (which make local version bumps unsafe under `npm install`) both
+// fail closed.
+func inspectGitNPMRepoContext(ctx context.Context, absRepoDir string, baseSHA string, headSHA string, changes []FileChange) npmRepoContext {
+	var changedPkgJSONs []FileChange
 	for _, ch := range changes {
 		if classifyFilePath(ch.Path).kind == "package_json" {
-			clean := strings.TrimPrefix(path.Clean(strings.ReplaceAll(ch.Path, "\\", "/")), "./")
-			changedPkgJSON[clean] = ch
+			changedPkgJSONs = append(changedPkgJSONs, ch)
 		}
 	}
-	for _, ch := range changes {
-		if classifyFilePath(ch.Path).kind != "package_json" || out[ch.Path] {
-			continue
+	if len(changedPkgJSONs) == 0 {
+		return npmRepoContext{}
+	}
+
+	byPath := map[string]gitPackageJSONMeta{}
+	listFailed := false
+
+	scanCommit := func(commitRef string) {
+		cmd := gitCommand(ctx, absRepoDir, "ls-tree", "-r", "-z", commitRef)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			listFailed = true
+			return
 		}
-		for _, anc := range ancestorPackageJSONPaths(ch.Path) {
-			ancCh, ok := changedPkgJSON[anc]
+		raw := bytes.TrimRight(stdout.Bytes(), "\x00")
+		if len(raw) == 0 {
+			return
+		}
+		for _, rec := range bytes.Split(raw, []byte{0}) {
+			if len(rec) == 0 {
+				continue
+			}
+			metaStr, entryPath, ok := strings.Cut(string(rec), "\t")
 			if !ok {
 				continue
 			}
-			if ancCh.OldMode == "120000" || ancCh.NewMode == "120000" ||
-				(len(bytes.TrimSpace(ancCh.BaseContent)) > 0 && packageJSONDocHasBlockingInstallHook(ancCh.BaseContent)) ||
-				(len(bytes.TrimSpace(ancCh.HeadContent)) > 0 && packageJSONDocHasBlockingInstallHook(ancCh.HeadContent)) {
-				out[ch.Path] = true
-				break
+			if classifyFilePath(entryPath).kind != "package_json" {
+				continue
+			}
+			cleanPath := normalizeRepoRel(entryPath)
+			cur := byPath[cleanPath]
+
+			fields := strings.Fields(metaStr)
+			if len(fields) < 3 || fields[0] == "120000" || fields[1] != "blob" {
+				cur.hasBlockingHook = true
+				cur.unreadable = true
+				byPath[cleanPath] = cur
+				continue
+			}
+			content, err := gitCatFileBlob(ctx, absRepoDir, fields[2])
+			if err != nil {
+				cur.hasBlockingHook = true
+				cur.unreadable = true
+				byPath[cleanPath] = cur
+				continue
+			}
+			hasHook, depNames, valid := inspectPackageJSONMeta(content)
+			if !valid {
+				cur.hasBlockingHook = true
+				cur.unreadable = true
+			}
+			if hasHook {
+				cur.hasBlockingHook = true
+			}
+			cur.depNames = uniqueSortedStrings(append(cur.depNames, depNames...))
+			byPath[cleanPath] = cur
+		}
+	}
+
+	scanCommit(headSHA)
+	scanCommit(baseSHA)
+
+	dependedBy := map[string]map[string]struct{}{}
+	for p, meta := range byPath {
+		for _, dep := range meta.depNames {
+			if dependedBy[dep] == nil {
+				dependedBy[dep] = map[string]struct{}{}
+			}
+			dependedBy[dep][p] = struct{}{}
+		}
+	}
+
+	out := npmRepoContext{
+		otherInstallHooks: map[string]bool{},
+		dependedVersions:  map[string]bool{},
+	}
+	for _, ch := range changedPkgJSONs {
+		cleanSelf := normalizeRepoRel(ch.Path)
+		if listFailed {
+			out.otherInstallHooks[ch.Path] = true
+			out.dependedVersions[ch.Path] = true
+			continue
+		}
+
+		for otherPath, meta := range byPath {
+			if otherPath == cleanSelf {
+				continue
+			}
+			if meta.hasBlockingHook {
+				out.otherInstallHooks[ch.Path] = true
+			}
+			if meta.unreadable {
+				out.dependedVersions[ch.Path] = true
+			}
+		}
+
+		if !out.dependedVersions[ch.Path] {
+			for _, pkgName := range []string{
+				extractPackageJSONName(ch.BaseContent),
+				extractPackageJSONName(ch.HeadContent),
+			} {
+				if pkgName == "" {
+					continue
+				}
+				for otherPath := range dependedBy[pkgName] {
+					if otherPath != cleanSelf {
+						out.dependedVersions[ch.Path] = true
+						break
+					}
+				}
+				if out.dependedVersions[ch.Path] {
+					break
+				}
+			}
+		}
+	}
+	return out
+}
+
+func mergeNPMRepoContext(changes []FileChange, gitCtx npmRepoContext) npmRepoContext {
+	out := npmRepoContext{
+		otherInstallHooks: map[string]bool{},
+		dependedVersions:  map[string]bool{},
+	}
+	for k, v := range gitCtx.otherInstallHooks {
+		if v {
+			out.otherInstallHooks[k] = true
+		}
+	}
+	for k, v := range gitCtx.dependedVersions {
+		if v {
+			out.dependedVersions[k] = true
+		}
+	}
+
+	type changedMeta struct {
+		cleanPath       string
+		hasBlockingHook bool
+		unreadable      bool
+		depNames        map[string]struct{}
+	}
+	var allChanged []changedMeta
+	for _, ch := range changes {
+		if classifyFilePath(ch.Path).kind != "package_json" {
+			continue
+		}
+		m := changedMeta{
+			cleanPath: normalizeRepoRel(ch.Path),
+			depNames:  map[string]struct{}{},
+		}
+		if ch.OldMode == "120000" || ch.NewMode == "120000" {
+			m.hasBlockingHook = true
+			m.unreadable = true
+		} else {
+			for _, blob := range [][]byte{ch.BaseContent, ch.HeadContent} {
+				if len(bytes.TrimSpace(blob)) == 0 {
+					continue
+				}
+				hasHook, deps, valid := inspectPackageJSONMeta(blob)
+				if !valid {
+					m.hasBlockingHook = true
+					m.unreadable = true
+				}
+				if hasHook {
+					m.hasBlockingHook = true
+				}
+				for _, d := range deps {
+					m.depNames[d] = struct{}{}
+				}
+			}
+		}
+		allChanged = append(allChanged, m)
+	}
+
+	for _, ch := range changes {
+		if classifyFilePath(ch.Path).kind != "package_json" {
+			continue
+		}
+		cleanSelf := normalizeRepoRel(ch.Path)
+		selfNames := []string{
+			extractPackageJSONName(ch.BaseContent),
+			extractPackageJSONName(ch.HeadContent),
+		}
+		for _, other := range allChanged {
+			if other.cleanPath == cleanSelf {
+				continue
+			}
+			if other.hasBlockingHook {
+				out.otherInstallHooks[ch.Path] = true
+			}
+			if other.unreadable {
+				out.dependedVersions[ch.Path] = true
+			}
+			for _, name := range selfNames {
+				if name != "" {
+					if _, dep := other.depNames[name]; dep {
+						out.dependedVersions[ch.Path] = true
+					}
+				}
 			}
 		}
 	}

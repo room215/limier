@@ -18,7 +18,12 @@ import (
 // explicit benign allowlist is compared raw via reflect.DeepEqual so parser-ignored
 // dependency attributes (such as markers, features, include-group, hasInstallScript,
 // or lockfile overrides) always fail closed.
-func benignOnly(kind string, base []byte, head []byte, ancestorHasNPMInstallHook bool) bool {
+type npmRepoContext struct {
+	otherInstallHooks map[string]bool // changed package.json path -> another package.json in repo has blocking install hook
+	dependedVersions  map[string]bool // changed package.json path -> another package.json in repo depends on its package name
+}
+
+func benignOnly(kind string, base []byte, head []byte, otherHasNPMInstallHook bool, blockNPMVersionBump bool) bool {
 	if len(bytes.TrimSpace(base)) == 0 || len(bytes.TrimSpace(head)) == 0 {
 		return false
 	}
@@ -27,7 +32,7 @@ func benignOnly(kind string, base []byte, head []byte, ancestorHasNPMInstallHook
 	case "pyproject_toml":
 		return isBenignPyprojectDiff(base, head)
 	case "package_json":
-		return isBenignPackageJSONDiff(base, head, ancestorHasNPMInstallHook)
+		return isBenignPackageJSONDiff(base, head, otherHasNPMInstallHook, blockNPMVersionBump)
 	case "cargo_toml":
 		return isBenignCargoTOMLDiff(base, head)
 	case "uv_lock":
@@ -73,7 +78,7 @@ func isBenignPyprojectDiff(base []byte, head []byte) bool {
 	return reflect.DeepEqual(baseDoc, headDoc)
 }
 
-func isBenignPackageJSONDiff(base []byte, head []byte, ancestorHasInstallHook bool) bool {
+func isBenignPackageJSONDiff(base []byte, head []byte, otherHasInstallHook bool, blockVersionBump bool) bool {
 	baseDoc, ok := decodeJSONObject(base)
 	if !ok {
 		return false
@@ -83,11 +88,17 @@ func isBenignPackageJSONDiff(base []byte, head []byte, ancestorHasInstallHook bo
 		return false
 	}
 
-	if !stripAllowedStringKeys(baseDoc, headDoc, "version", "description") {
-		return false
+	if blockVersionBump {
+		if !stripAllowedStringKeys(baseDoc, headDoc, "description") {
+			return false
+		}
+	} else {
+		if !stripAllowedStringKeys(baseDoc, headDoc, "version", "description") {
+			return false
+		}
 	}
 
-	if !stripAllowedPackageJSONScripts(baseDoc, headDoc, ancestorHasInstallHook) {
+	if !stripAllowedPackageJSONScripts(baseDoc, headDoc, otherHasInstallHook) {
 		return false
 	}
 
@@ -192,25 +203,15 @@ func isBenignPackageLockDiff(base []byte, head []byte) bool {
 		return false
 	}
 
+	// Only allow root ("") package version bumps in package-lock.json; bumping a
+	// workspace member's version can break a sibling's semver range and cause
+	// `npm install` to pull that package name from the public registry.
 	basePkgs, baseHasPkgs := asMap(baseDoc["packages"])
 	headPkgs, headHasPkgs := asMap(headDoc["packages"])
 	if baseHasPkgs && headHasPkgs {
-		for k, bRaw := range basePkgs {
-			hRaw, inHead := headPkgs[k]
-			if !inHead {
-				continue
-			}
-			bEntry, okB := asMap(bRaw)
-			hEntry, okH := asMap(hRaw)
-			if !okB || !okH {
-				continue
-			}
-			if k != "" && hasNodeModulesSegment(k) {
-				continue
-			}
-			if !isNonLinkWorkspacePackageLockEntry(bEntry) || !isNonLinkWorkspacePackageLockEntry(hEntry) {
-				continue
-			}
+		bEntry, okB := asMap(basePkgs[""])
+		hEntry, okH := asMap(headPkgs[""])
+		if okB && okH && isNonLinkWorkspacePackageLockEntry(bEntry) && isNonLinkWorkspacePackageLockEntry(hEntry) {
 			if !stripAllowedStringKeys(bEntry, hEntry, "version") {
 				return false
 			}
@@ -218,15 +219,6 @@ func isBenignPackageLockDiff(base []byte, head []byte) bool {
 	}
 
 	return reflect.DeepEqual(baseDoc, headDoc)
-}
-
-func hasNodeModulesSegment(pkgPath string) bool {
-	for _, seg := range strings.Split(pkgPath, "/") {
-		if seg == "node_modules" {
-			return true
-		}
-	}
-	return false
 }
 
 func isNonLinkWorkspacePackageLockEntry(entry map[string]any) bool {
@@ -245,8 +237,8 @@ func isNonLinkWorkspacePackageLockEntry(entry map[string]any) bool {
 	return true
 }
 
-func stripAllowedPackageJSONScripts(baseDoc map[string]any, headDoc map[string]any, ancestorHasInstallHook bool) bool {
-	changed, issues := validatePackageJSONScriptsChange("", baseDoc, headDoc, ancestorHasInstallHook)
+func stripAllowedPackageJSONScripts(baseDoc map[string]any, headDoc map[string]any, otherHasInstallHook bool) bool {
+	changed, issues := validatePackageJSONScriptsChange("", baseDoc, headDoc, otherHasInstallHook)
 	if !changed {
 		return true
 	}
@@ -258,29 +250,68 @@ func stripAllowedPackageJSONScripts(baseDoc map[string]any, headDoc map[string]a
 	return true
 }
 
-func packageJSONDocHasBlockingInstallHook(data []byte) bool {
+// inspectPackageJSONMeta parses a package.json blob strictly and reports whether
+// it defines a blocking install-time hook and which dependency package names it
+// references. Malformed or duplicate-key JSON returns ok=false so callers fail closed.
+func inspectPackageJSONMeta(data []byte) (hasBlockingHook bool, depNames []string, ok bool) {
+	doc, decoded := decodeJSONObject(data)
+	if !decoded {
+		return true, nil, false
+	}
+	if raw, has := doc["scripts"]; has {
+		scripts, valid := parseStrictStringMap(raw, true)
+		if !valid {
+			return true, nil, false
+		}
+		for name, val := range scripts {
+			if !isNPMInstallTimeHook(name) {
+				continue
+			}
+			if isExemptUnchangedHuskyPrepare(name, val, val) {
+				continue
+			}
+			hasBlockingHook = true
+			break
+		}
+	}
+
+	seenDeps := map[string]struct{}{}
+	for _, sectionName := range []string{
+		"dependencies",
+		"optionalDependencies",
+		"devDependencies",
+		"peerDependencies",
+	} {
+		rawSection, exists := doc[sectionName]
+		if !exists || rawSection == nil {
+			continue
+		}
+		section, isObj := asMap(rawSection)
+		if !isObj {
+			return true, nil, false
+		}
+		for depKey, rawSpec := range section {
+			name := strings.TrimSpace(depKey)
+			if name != "" {
+				seenDeps[name] = struct{}{}
+			}
+			if spec, isStr := rawSpec.(string); isStr && strings.HasPrefix(strings.TrimSpace(spec), "npm:") {
+				if aliasedName, _, okAlias := splitNPMAliasSpec(spec); okAlias && strings.TrimSpace(aliasedName) != "" {
+					seenDeps[strings.TrimSpace(aliasedName)] = struct{}{}
+				}
+			}
+		}
+	}
+	return hasBlockingHook, sortedKeys(seenDeps), true
+}
+
+func extractPackageJSONName(data []byte) string {
 	doc, ok := decodeJSONObject(data)
 	if !ok {
-		return true
+		return ""
 	}
-	raw, has := doc["scripts"]
-	if !has {
-		return false
-	}
-	scripts, ok := parseStrictStringMap(raw, true)
-	if !ok {
-		return true
-	}
-	for name, val := range scripts {
-		if !isNPMInstallTimeHook(name) {
-			continue
-		}
-		if isExemptUnchangedHuskyPrepare(name, val, val) {
-			continue
-		}
-		return true
-	}
-	return false
+	name, _ := doc["name"].(string)
+	return strings.TrimSpace(name)
 }
 
 func isExemptUnchangedHuskyPrepare(name string, baseVal string, headVal string) bool {
@@ -336,7 +367,7 @@ func scriptLooksLikeCodeFetch(script string) bool {
 			switch {
 			case isUnconditionalFetchTool(cmd):
 				return true
-			case cmd == "npm" || cmd == "pnpm" || cmd == "yarn" || cmd == "bun":
+			case cmd == "npm" || cmd == "pnpm" || cmd == "yarn" || cmd == "yarnpkg" || cmd == "bun":
 				switch next {
 				case "run", "run-script", "test", "start":
 				default:
@@ -393,7 +424,7 @@ func scriptLooksLikeCodeFetch(script string) bool {
 
 func isUnconditionalFetchTool(cmd string) bool {
 	switch cmd {
-	case "npx", "dlx", "bunx", "uvx", "pipx", "curl", "wget", "corepack", "uv", "deno", "pip":
+	case "npx", "pnpx", "dlx", "bunx", "uvx", "pipx", "curl", "wget", "corepack", "uv", "deno", "pip":
 		return true
 	}
 	return strings.HasPrefix(cmd, "pip3") || strings.HasPrefix(cmd, "pip2")

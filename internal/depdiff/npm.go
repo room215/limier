@@ -13,7 +13,7 @@ import (
 	"go.yaml.in/yaml/v4"
 )
 
-func extractNPMChanges(changes []FileChange, ancestorInstallHooks map[string]bool) Result {
+func extractNPMChanges(changes []FileChange, otherInstallHooks map[string]bool) Result {
 	if len(changes) == 0 {
 		return Result{}
 	}
@@ -79,10 +79,10 @@ func extractNPMChanges(changes []FileChange, ancestorInstallHooks map[string]boo
 		}
 
 		// Flag rejected package.json scripts changes (changed install-time hooks,
-		// scripts edits while a local or ancestor install-time hook is present,
-		// malformed scripts, or script commands that look like package/code fetches)
-		// even when paired with an otherwise clean dependency upgrade.
-		_, scriptIssues := validatePackageJSONScriptsChange(mf.Path, baseDoc.raw, headDoc.raw, ancestorInstallHooks[mf.Path])
+		// scripts edits while a local or other repo package.json install-time hook
+		// is present, malformed scripts, or script commands that look like
+		// package/code fetches) even when paired with an otherwise clean upgrade.
+		_, scriptIssues := validatePackageJSONScriptsChange(mf.Path, baseDoc.raw, headDoc.raw, otherInstallHooks[mf.Path])
 		result.Issues = append(result.Issues, scriptIssues...)
 
 		nearbyUpgrades := nearestDirMatchSlice(path.Dir(mf.Path), lockUpgradesByDir)
@@ -235,7 +235,7 @@ func isNPMInstallTimeHook(name string) bool {
 // validatePackageJSONScriptsChange is the single source of truth for package.json
 // scripts checks shared by both extractNPMChanges and benignOnly so adding a
 // dependency upgrade can never weaken a rejected scripts edit.
-func validatePackageJSONScriptsChange(filePath string, baseRaw map[string]any, headRaw map[string]any, ancestorHasInstallHook bool) (changed bool, issues []Issue) {
+func validatePackageJSONScriptsChange(filePath string, baseRaw map[string]any, headRaw map[string]any, otherHasInstallHook bool) (changed bool, issues []Issue) {
 	baseScriptsRaw, baseHas := baseRaw["scripts"]
 	headScriptsRaw, headHas := headRaw["scripts"]
 	if !baseHas && !headHas {
@@ -279,11 +279,11 @@ func validatePackageJSONScriptsChange(filePath string, baseRaw map[string]any, h
 		})
 	}
 
-	if ancestorHasInstallHook {
+	if otherHasInstallHook {
 		issues = append(issues, Issue{
 			Ecosystem: "npm",
 			File:      filePath,
-			Message:   fmt.Sprintf("package.json \"scripts\" changed in %s while an ancestor package.json defines an install-time lifecycle script", filePath),
+			Message:   fmt.Sprintf("package.json \"scripts\" changed in %s while another package.json in the repository defines an install-time lifecycle script", filePath),
 		})
 	}
 

@@ -572,10 +572,42 @@ func TestRunGitHubCIPlanOnlyContract(t *testing.T) {
 
 		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
 		if status.Status != "needs_review" || status.OperatorRecommendation != "needs_review" {
-			t.Fatalf("status = %#v, want needs_review when ancestor package.json defines postinstall", status)
+			t.Fatalf("status = %#v, want needs_review when another package.json defines postinstall", status)
 		}
-		if len(status.Issues) == 0 || !strings.Contains(status.Issues[0], "ancestor package.json") {
-			t.Fatalf("status.Issues = %#v, want ancestor package.json install hook issue", status.Issues)
+		if len(status.Issues) == 0 || !strings.Contains(status.Issues[0], "another package.json") {
+			t.Fatalf("status.Issues = %#v, want another package.json install hook issue", status.Issues)
+		}
+	})
+
+	t.Run("monorepo workspace version bump depended on by sibling returns needs_review", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"package.json":                   `{"name":"root","workspaces":["packages/*"]}` + "\n",
+			"packages/a/package.json":        `{"name":"@app/a","version":"1.0.0","dependencies":{"left-pad":"^1.0.0"}}` + "\n",
+			"packages/left-pad/package.json": `{"name":"left-pad","version":"1.0.0"}` + "\n",
+		}, map[string]string{
+			"package.json":                   `{"name":"root","workspaces":["packages/*"]}` + "\n",
+			"packages/a/package.json":        `{"name":"@app/a","version":"1.0.0","dependencies":{"left-pad":"^1.0.0"}}` + "\n",
+			"packages/left-pad/package.json": `{"name":"left-pad","version":"9.0.0"}` + "\n",
+		})
+		outputDir := filepath.Join(t.TempDir(), "limier")
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   repo,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			planOnly:  true,
+			getenv:    emptyCIEnv,
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI(workspace version bump) error = %v", err)
+		}
+
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.Status != "needs_review" || status.OperatorRecommendation != "needs_review" {
+			t.Fatalf("status = %#v, want needs_review for depended workspace version bump", status)
 		}
 	})
 }
