@@ -235,10 +235,11 @@ func ExtractGitWithOptions(ctx context.Context, repoDir string, baseRef string, 
 		changes = append(changes, change)
 	}
 
-	result := ExtractChangesWithOptions(changes, ExtractOptions{
+	ancestorInstallHooks := detectAncestorNPMInstallHooksGit(ctx, absRepoDir, effectiveBase, headSHA, changes)
+	result := extractChangesWithContext(changes, ExtractOptions{
 		PolicyPaths:      policyPaths,
 		ExactPolicyPaths: exactPolicyPaths,
-	})
+	}, ancestorInstallHooks)
 	result.BaseSHA = baseSHA
 	result.HeadSHA = headSHA
 	if warning != "" {
@@ -312,13 +313,18 @@ func ReadGitRegularFile(ctx context.Context, repoDir string, commitRef string, r
 // ExtractChangesWithOptions parses base/head changes while guarding additional
 // repository-relative policy, scenario, or fixture paths.
 func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result {
+	return extractChangesWithContext(changes, opts, nil)
+}
+
+func extractChangesWithContext(changes []FileChange, opts ExtractOptions, gitAncestorInstallHooks map[string]bool) Result {
 	var (
-		npmChanges      []FileChange
-		pipChanges      []FileChange
-		cargoChanges    []FileChange
-		depFilesSeen    = map[string]struct{}{}
-		benignFilesSeen = map[string]bool{}
-		result          Result
+		npmChanges           []FileChange
+		pipChanges           []FileChange
+		cargoChanges         []FileChange
+		depFilesSeen         = map[string]struct{}{}
+		benignFilesSeen      = map[string]bool{}
+		ancestorInstallHooks = mergeAncestorNPMInstallHooks(changes, gitAncestorInstallHooks)
+		result               Result
 	)
 	policyPaths := normalizePolicyPaths(opts.PolicyPaths, true)
 	exactPolicyPaths := normalizePolicyPaths(opts.ExactPolicyPaths, false)
@@ -370,7 +376,7 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 				})
 			}
 		case roleManifest, roleLockfile:
-			if !policyMatched && change.Status == "M" && benignOnly(c.kind, change.BaseContent, change.HeadContent) {
+			if !policyMatched && change.Status == "M" && benignOnly(c.kind, change.BaseContent, change.HeadContent, ancestorInstallHooks[change.Path]) {
 				if prev, exists := benignFilesSeen[change.Path]; !exists || prev {
 					benignFilesSeen[change.Path] = true
 				}
@@ -388,7 +394,7 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 		}
 	}
 
-	mergeResult(&result, extractNPMChanges(npmChanges))
+	mergeResult(&result, extractNPMChanges(npmChanges, ancestorInstallHooks))
 	mergeResult(&result, extractPIPChanges(pipChanges))
 	mergeResult(&result, extractCargoChanges(cargoChanges))
 
@@ -420,6 +426,101 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 	result.Issues = deduplicateAndSortIssues(result.Issues)
 	result.Removals = deduplicateAndSortRemovals(result.Removals)
 	return result
+}
+
+func ancestorPackageJSONPaths(filePath string) []string {
+	clean := path.Clean(strings.TrimSpace(strings.ReplaceAll(filePath, "\\", "/")))
+	clean = strings.TrimPrefix(clean, "./")
+	dir := path.Dir(clean)
+	if dir == "." || dir == "/" || dir == "" {
+		return nil
+	}
+	var out []string
+	for {
+		parent := path.Dir(dir)
+		if parent == dir {
+			break
+		}
+		if parent == "." {
+			out = append(out, "package.json")
+			break
+		}
+		out = append(out, path.Join(parent, "package.json"))
+		dir = parent
+	}
+	return out
+}
+
+func detectAncestorNPMInstallHooksGit(ctx context.Context, absRepoDir string, baseSHA string, headSHA string, changes []FileChange) map[string]bool {
+	type cacheKey struct {
+		commit string
+		path   string
+	}
+	cache := map[cacheKey]bool{}
+	checkCommitAncestor := func(commit string, ancestorPath string) bool {
+		k := cacheKey{commit: commit, path: ancestorPath}
+		if v, ok := cache[k]; ok {
+			return v
+		}
+		data, exists, err := ReadGitRegularFile(ctx, absRepoDir, commit, ancestorPath)
+		hasHook := false
+		if err != nil {
+			// Fail closed if an ancestor package.json is a symlink or cannot be read.
+			hasHook = true
+		} else if exists {
+			hasHook = packageJSONDocHasBlockingInstallHook(data)
+		}
+		cache[k] = hasHook
+		return hasHook
+	}
+
+	out := map[string]bool{}
+	for _, change := range changes {
+		if classifyFilePath(change.Path).kind != "package_json" {
+			continue
+		}
+		for _, anc := range ancestorPackageJSONPaths(change.Path) {
+			if checkCommitAncestor(headSHA, anc) || checkCommitAncestor(baseSHA, anc) {
+				out[change.Path] = true
+				break
+			}
+		}
+	}
+	return out
+}
+
+func mergeAncestorNPMInstallHooks(changes []FileChange, gitHooks map[string]bool) map[string]bool {
+	out := make(map[string]bool, len(gitHooks))
+	for k, v := range gitHooks {
+		if v {
+			out[k] = true
+		}
+	}
+	changedPkgJSON := map[string]FileChange{}
+	for _, ch := range changes {
+		if classifyFilePath(ch.Path).kind == "package_json" {
+			clean := strings.TrimPrefix(path.Clean(strings.ReplaceAll(ch.Path, "\\", "/")), "./")
+			changedPkgJSON[clean] = ch
+		}
+	}
+	for _, ch := range changes {
+		if classifyFilePath(ch.Path).kind != "package_json" || out[ch.Path] {
+			continue
+		}
+		for _, anc := range ancestorPackageJSONPaths(ch.Path) {
+			ancCh, ok := changedPkgJSON[anc]
+			if !ok {
+				continue
+			}
+			if ancCh.OldMode == "120000" || ancCh.NewMode == "120000" ||
+				(len(bytes.TrimSpace(ancCh.BaseContent)) > 0 && packageJSONDocHasBlockingInstallHook(ancCh.BaseContent)) ||
+				(len(bytes.TrimSpace(ancCh.HeadContent)) > 0 && packageJSONDocHasBlockingInstallHook(ancCh.HeadContent)) {
+				out[ch.Path] = true
+				break
+			}
+		}
+	}
+	return out
 }
 
 func cleanRepoRelativePath(raw string) (string, bool) {

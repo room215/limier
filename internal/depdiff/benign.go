@@ -18,7 +18,7 @@ import (
 // explicit benign allowlist is compared raw via reflect.DeepEqual so parser-ignored
 // dependency attributes (such as markers, features, include-group, hasInstallScript,
 // or lockfile overrides) always fail closed.
-func benignOnly(kind string, base []byte, head []byte) bool {
+func benignOnly(kind string, base []byte, head []byte, ancestorHasNPMInstallHook bool) bool {
 	if len(bytes.TrimSpace(base)) == 0 || len(bytes.TrimSpace(head)) == 0 {
 		return false
 	}
@@ -27,7 +27,7 @@ func benignOnly(kind string, base []byte, head []byte) bool {
 	case "pyproject_toml":
 		return isBenignPyprojectDiff(base, head)
 	case "package_json":
-		return isBenignPackageJSONDiff(base, head)
+		return isBenignPackageJSONDiff(base, head, ancestorHasNPMInstallHook)
 	case "cargo_toml":
 		return isBenignCargoTOMLDiff(base, head)
 	case "uv_lock":
@@ -63,13 +63,17 @@ func isBenignPyprojectDiff(base []byte, head []byte) bool {
 		}
 	}
 
+	// Allow only narrow dev/lint/test/typecheck tool configs that operate on
+	// already-installed or in-repo code (consistent with Limier ignoring conftest.py),
+	// excluding tools that invoke external installers or command hooks (e.g. tox, pylint,
+	// hatch, setuptools, semantic_release).
 	stripBenignToolTables(baseDoc, "pytest", "coverage", "ruff", "mypy")
 	stripBenignToolTables(headDoc, "pytest", "coverage", "ruff", "mypy")
 
 	return reflect.DeepEqual(baseDoc, headDoc)
 }
 
-func isBenignPackageJSONDiff(base []byte, head []byte) bool {
+func isBenignPackageJSONDiff(base []byte, head []byte, ancestorHasInstallHook bool) bool {
 	baseDoc, ok := decodeJSONObject(base)
 	if !ok {
 		return false
@@ -83,7 +87,7 @@ func isBenignPackageJSONDiff(base []byte, head []byte) bool {
 		return false
 	}
 
-	if !stripAllowedPackageJSONScripts(baseDoc, headDoc) {
+	if !stripAllowedPackageJSONScripts(baseDoc, headDoc, ancestorHasInstallHook) {
 		return false
 	}
 
@@ -241,60 +245,42 @@ func isNonLinkWorkspacePackageLockEntry(entry map[string]any) bool {
 	return true
 }
 
-func stripAllowedPackageJSONScripts(baseDoc map[string]any, headDoc map[string]any) bool {
-	baseRaw, baseHas := baseDoc["scripts"]
-	headRaw, headHas := headDoc["scripts"]
-	if !baseHas && !headHas {
+func stripAllowedPackageJSONScripts(baseDoc map[string]any, headDoc map[string]any, ancestorHasInstallHook bool) bool {
+	changed, issues := validatePackageJSONScriptsChange("", baseDoc, headDoc, ancestorHasInstallHook)
+	if !changed {
 		return true
 	}
-	if baseHas == headHas && reflect.DeepEqual(baseRaw, headRaw) {
-		return true
-	}
-
-	baseScripts, ok := parseStrictStringMap(baseRaw, baseHas)
-	if !ok {
+	if len(issues) > 0 {
 		return false
 	}
-	headScripts, ok := parseStrictStringMap(headRaw, headHas)
-	if !ok {
-		return false
-	}
-
-	// If base or head defines any install-time hook (other than an unchanged exact
-	// "prepare": "husky" or "husky install"), treat scripts edits as non-benign
-	// because install-time hooks can invoke other npm scripts directly or via pre*/post*.
-	for name, val := range baseScripts {
-		if !isNPMInstallTimeHook(name) {
-			continue
-		}
-		if headVal, inHead := headScripts[name]; inHead && isExemptUnchangedHuskyPrepare(name, val, headVal) {
-			continue
-		}
-		return false
-	}
-	for name, val := range headScripts {
-		if !isNPMInstallTimeHook(name) {
-			continue
-		}
-		if baseVal, inBase := baseScripts[name]; inBase && isExemptUnchangedHuskyPrepare(name, baseVal, val) {
-			continue
-		}
-		return false
-	}
-
-	// Reject added or modified script values that appear to fetch external packages or remote code.
-	for name, headVal := range headScripts {
-		if baseVal, inBase := baseScripts[name]; inBase && baseVal == headVal {
-			continue
-		}
-		if scriptLooksLikeCodeFetch(headVal) {
-			return false
-		}
-	}
-
 	delete(baseDoc, "scripts")
 	delete(headDoc, "scripts")
 	return true
+}
+
+func packageJSONDocHasBlockingInstallHook(data []byte) bool {
+	doc, ok := decodeJSONObject(data)
+	if !ok {
+		return true
+	}
+	raw, has := doc["scripts"]
+	if !has {
+		return false
+	}
+	scripts, ok := parseStrictStringMap(raw, true)
+	if !ok {
+		return true
+	}
+	for name, val := range scripts {
+		if !isNPMInstallTimeHook(name) {
+			continue
+		}
+		if isExemptUnchangedHuskyPrepare(name, val, val) {
+			continue
+		}
+		return true
+	}
+	return false
 }
 
 func isExemptUnchangedHuskyPrepare(name string, baseVal string, headVal string) bool {
@@ -305,51 +291,97 @@ func isExemptUnchangedHuskyPrepare(name string, baseVal string, headVal string) 
 	return trimmed == "husky" || trimmed == "husky install"
 }
 
+// scriptLooksLikeCodeFetch is a best-effort heuristic that rejects package.json
+// script commands likely to fetch external packages or remote code. For JS package
+// managers it uses a strict allowlist on the direct next token (run, run-script,
+// test, start) so value-taking flags (e.g. --prefix, -C, --cwd) and install/exec
+// subcommands fail closed.
 func scriptLooksLikeCodeFetch(script string) bool {
 	lower := strings.ToLower(script)
-	if strings.Contains(lower, "://") {
+	if strings.Contains(lower, "://") || strings.Contains(lower, "git@") {
 		return true
 	}
 
-	tokens := strings.FieldsFunc(lower, func(r rune) bool {
+	// Split into shell command segments so a command at the end of a segment
+	// (for example "yarn && test") cannot borrow the next segment's command word.
+	segments := strings.FieldsFunc(lower, func(r rune) bool {
 		switch r {
-		case ' ', '\t', '\r', '\n', ';', '&', '|', '(', ')', '`', '\'', '"':
+		case ';', '&', '|', '(', ')', '`', '\n', '\r':
 			return true
 		default:
 			return false
 		}
 	})
 
-	for i, tok := range tokens {
-		cmd := path.Base(tok)
-		switch cmd {
-		case "npx", "dlx", "bunx", "uvx", "pipx", "curl", "wget":
-			return true
-		case "npm", "pnpm", "yarn", "bun":
-			switch nextNonFlagToken(tokens[i+1:]) {
-			case "install", "i", "add", "ci", "dlx", "exec":
+	for _, seg := range segments {
+		tokens := strings.FieldsFunc(seg, func(r rune) bool {
+			switch r {
+			case ' ', '\t', '\'', '"':
 				return true
+			default:
+				return false
 			}
-		case "pip", "pip3":
-			switch nextNonFlagToken(tokens[i+1:]) {
-			case "install", "download", "wheel":
+		})
+
+		for i, tok := range tokens {
+			cmd := path.Base(tok)
+			if cmd == "" || cmd == "." || cmd == "/" {
+				continue
+			}
+			next := ""
+			if i+1 < len(tokens) {
+				next = tokens[i+1]
+			}
+
+			switch {
+			case isUnconditionalFetchTool(cmd):
 				return true
-			}
-		case "uv":
-			switch nextNonFlagToken(tokens[i+1:]) {
-			case "pip", "add", "sync", "tool", "run":
-				return true
-			}
-		default:
-			if cmd == "python" || strings.HasPrefix(cmd, "python3") {
-				for j := i + 1; j+1 < len(tokens); j++ {
-					if tokens[j] == "-m" {
-						if tokens[j+1] == "pip" || tokens[j+1] == "pipx" || tokens[j+1] == "uv" {
+			case cmd == "npm" || cmd == "pnpm" || cmd == "yarn" || cmd == "bun":
+				switch next {
+				case "run", "run-script", "test", "start":
+				default:
+					return true
+				}
+			case cmd == "poetry":
+				if next != "run" {
+					return true
+				}
+			case cmd == "cargo":
+				switch {
+				case next == "install", next == "add", next == "update", next == "fetch", next == "binstall",
+					strings.HasPrefix(next, "-"), strings.HasPrefix(next, "+"):
+					return true
+				}
+			case cmd == "go":
+				switch {
+				case next == "run", next == "install", next == "get", next == "mod",
+					strings.HasPrefix(next, "-"):
+					return true
+				}
+			case cmd == "git":
+				switch {
+				case next == "clone", next == "fetch", next == "pull", next == "submodule", next == "ls-remote", next == "archive",
+					strings.HasPrefix(next, "-"):
+					return true
+				}
+			case cmd == "python" || strings.HasPrefix(cmd, "python3") || strings.HasPrefix(cmd, "python2"):
+				for j := i + 1; j < len(tokens); j++ {
+					t := tokens[j]
+					if t == "-m" && j+1 < len(tokens) {
+						mod := tokens[j+1]
+						if mod == "pip" || mod == "pipx" || mod == "uv" || mod == "ensurepip" {
 							return true
 						}
 						break
 					}
-					if !strings.HasPrefix(tokens[j], "-") {
+					if strings.HasPrefix(t, "-m") && len(t) > 2 {
+						mod := t[2:]
+						if mod == "pip" || mod == "pipx" || mod == "uv" || mod == "ensurepip" {
+							return true
+						}
+						break
+					}
+					if !strings.HasPrefix(t, "-") {
 						break
 					}
 				}
@@ -359,17 +391,12 @@ func scriptLooksLikeCodeFetch(script string) bool {
 	return false
 }
 
-func nextNonFlagToken(tokens []string) string {
-	for _, tok := range tokens {
-		if tok == "--" {
-			return ""
-		}
-		if strings.HasPrefix(tok, "-") {
-			continue
-		}
-		return tok
+func isUnconditionalFetchTool(cmd string) bool {
+	switch cmd {
+	case "npx", "dlx", "bunx", "uvx", "pipx", "curl", "wget", "corepack", "uv", "deno", "pip":
+		return true
 	}
-	return ""
+	return strings.HasPrefix(cmd, "pip3") || strings.HasPrefix(cmd, "pip2")
 }
 
 func parseStrictStringMap(raw any, present bool) (map[string]string, bool) {

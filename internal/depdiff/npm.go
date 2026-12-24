@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"net/url"
 	"path"
+	"reflect"
 	"sort"
 	"strings"
 
 	"go.yaml.in/yaml/v4"
 )
 
-func extractNPMChanges(changes []FileChange) Result {
+func extractNPMChanges(changes []FileChange, ancestorInstallHooks map[string]bool) Result {
 	if len(changes) == 0 {
 		return Result{}
 	}
@@ -77,9 +78,12 @@ func extractNPMChanges(changes []FileChange) Result {
 			}
 		}
 
-		// Flag changed install-time lifecycle hooks in package.json scripts even when
-		// paired with an otherwise clean dependency upgrade.
-		result.Issues = append(result.Issues, diffPackageJSONInstallHooks(mf.Path, baseDoc.raw, headDoc.raw)...)
+		// Flag rejected package.json scripts changes (changed install-time hooks,
+		// scripts edits while a local or ancestor install-time hook is present,
+		// malformed scripts, or script commands that look like package/code fetches)
+		// even when paired with an otherwise clean dependency upgrade.
+		_, scriptIssues := validatePackageJSONScriptsChange(mf.Path, baseDoc.raw, headDoc.raw, ancestorInstallHooks[mf.Path])
+		result.Issues = append(result.Issues, scriptIssues...)
 
 		nearbyUpgrades := nearestDirMatchSlice(path.Dir(mf.Path), lockUpgradesByDir)
 		lockByPkg := map[string][]Upgrade{}
@@ -228,27 +232,29 @@ func isNPMInstallTimeHook(name string) bool {
 	}
 }
 
-func diffPackageJSONInstallHooks(filePath string, baseRaw map[string]any, headRaw map[string]any) []Issue {
+// validatePackageJSONScriptsChange is the single source of truth for package.json
+// scripts checks shared by both extractNPMChanges and benignOnly so adding a
+// dependency upgrade can never weaken a rejected scripts edit.
+func validatePackageJSONScriptsChange(filePath string, baseRaw map[string]any, headRaw map[string]any, ancestorHasInstallHook bool) (changed bool, issues []Issue) {
 	baseScriptsRaw, baseHas := baseRaw["scripts"]
 	headScriptsRaw, headHas := headRaw["scripts"]
 	if !baseHas && !headHas {
-		return nil
+		return false, nil
 	}
-	if baseHas == headHas && canonicalValuesEqual(baseScriptsRaw, headScriptsRaw) {
-		return nil
+	if baseHas == headHas && reflect.DeepEqual(baseScriptsRaw, headScriptsRaw) {
+		return false, nil
 	}
 
-	baseScripts, baseOK := parsePackageJSONScriptsSection(baseScriptsRaw, baseHas)
-	headScripts, headOK := parsePackageJSONScriptsSection(headScriptsRaw, headHas)
+	baseScripts, baseOK := parseStrictStringMap(baseScriptsRaw, baseHas)
+	headScripts, headOK := parseStrictStringMap(headScriptsRaw, headHas)
 	if !baseOK || !headOK {
-		return []Issue{{
+		return true, []Issue{{
 			Ecosystem: "npm",
 			File:      filePath,
 			Message:   fmt.Sprintf("package.json \"scripts\" section is malformed in %s", filePath),
 		}}
 	}
 
-	var issues []Issue
 	for _, name := range unionMapKeys(baseScripts, headScripts) {
 		if !isNPMInstallTimeHook(name) {
 			continue
@@ -261,28 +267,47 @@ func diffPackageJSONInstallHooks(filePath string, baseRaw map[string]any, headRa
 				File:      filePath,
 				Message:   fmt.Sprintf("package.json install-time lifecycle script %q changed in %s", name, filePath),
 			})
+			continue
 		}
+		if isExemptUnchangedHuskyPrepare(name, bVal, hVal) {
+			continue
+		}
+		issues = append(issues, Issue{
+			Ecosystem: "npm",
+			File:      filePath,
+			Message:   fmt.Sprintf("package.json \"scripts\" changed while install-time lifecycle script %q is present in %s", name, filePath),
+		})
 	}
-	return issues
-}
 
-func parsePackageJSONScriptsSection(raw any, present bool) (map[string]string, bool) {
-	if !present || raw == nil {
-		return map[string]string{}, true
+	if ancestorHasInstallHook {
+		issues = append(issues, Issue{
+			Ecosystem: "npm",
+			File:      filePath,
+			Message:   fmt.Sprintf("package.json \"scripts\" changed in %s while an ancestor package.json defines an install-time lifecycle script", filePath),
+		})
 	}
-	section, ok := raw.(map[string]any)
-	if !ok {
-		return nil, false
-	}
-	out := make(map[string]string, len(section))
-	for k, v := range section {
-		s, ok := v.(string)
-		if !ok {
-			return nil, false
+
+	for _, name := range unionMapKeys(baseScripts, headScripts) {
+		if isNPMInstallTimeHook(name) {
+			continue
 		}
-		out[k] = s
+		hVal, inHead := headScripts[name]
+		if !inHead {
+			continue
+		}
+		if bVal, inBase := baseScripts[name]; inBase && bVal == hVal {
+			continue
+		}
+		if scriptLooksLikeCodeFetch(hVal) {
+			issues = append(issues, Issue{
+				Ecosystem: "npm",
+				File:      filePath,
+				Message:   fmt.Sprintf("package.json script %q in %s may fetch external packages or remote code", name, filePath),
+			})
+		}
 	}
-	return out, true
+
+	return true, issues
 }
 
 func parsePackageJSONDoc(data []byte) (packageJSONDoc, error) {
