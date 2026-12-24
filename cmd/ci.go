@@ -732,13 +732,37 @@ func resolveGitDiffPlan(ctx context.Context, repoDir string, baseRef string, hea
 			st.Warnings = plan.Warnings
 			return dependencyPlan{}, st, false, nil
 		}
-		st := skippedStatus("needs_review", verdict.RecommendationNeedsReview, "Dependency-relevant files changed, but no comparable package version upgrades were detected in the git diff; review this update manually.", prNumber)
+		unverified := unverifiedDependencyFiles(diffResult.DependencyFiles, diffResult.BenignFiles)
+		if len(unverified) == 0 {
+			st := skippedStatus("not_applicable", verdict.RecommendationGoodToGo, fmt.Sprintf("Only non-dependency changes were detected in dependency files (%s), so Limier did not run.", strings.Join(diffResult.DependencyFiles, ", ")), prNumber)
+			st.DiscoverySource = "git_diff"
+			st.Warnings = plan.Warnings
+			return dependencyPlan{}, st, false, nil
+		}
+		st := skippedStatus("needs_review", verdict.RecommendationNeedsReview, fmt.Sprintf("Dependency-relevant files changed (%s), but no comparable package version upgrades were detected in the git diff; review this update manually.", strings.Join(unverified, ", ")), prNumber)
 		st.DiscoverySource = "git_diff"
 		st.Warnings = plan.Warnings
 		return dependencyPlan{}, st, false, nil
 	}
 
 	return plan, ciStatus{}, true, nil
+}
+
+func unverifiedDependencyFiles(dependencyFiles []string, benignFiles []string) []string {
+	if len(dependencyFiles) == 0 {
+		return nil
+	}
+	benign := make(map[string]struct{}, len(benignFiles))
+	for _, f := range benignFiles {
+		benign[f] = struct{}{}
+	}
+	var out []string
+	for _, f := range dependencyFiles {
+		if _, ok := benign[f]; !ok {
+			out = append(out, f)
+		}
+	}
+	return out
 }
 
 func worstRecommendation(a verdict.Recommendation, b verdict.Recommendation) verdict.Recommendation {

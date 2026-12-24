@@ -361,6 +361,157 @@ func TestRunGitHubCIPlanOnlyContract(t *testing.T) {
 			t.Fatalf("GITHUB_OUTPUT = %q, want needs-run=false and policy-exit-code=1", outText)
 		}
 	})
+
+	t.Run("benign non-dependency manifest and lockfile edits finalize not_applicable with needs-run=false", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"pyproject.toml": "[project]\nname = \"core-iam\"\nversion = \"2.10.0\"\ndependencies = [\"pyjwt>=2.10.1\"]\n[tool.coverage.run]\ncore = \"sysmon\"\n",
+			"uv.lock":        "version = 1\n\n[[package]]\nname = \"core-iam\"\nversion = \"2.10.0\"\nsource = { virtual = \".\" }\n",
+			"front/package.json": `{
+  "name": "front",
+  "version": "1.0.0",
+  "scripts": {"build": "vite build"}
+}` + "\n",
+		}, map[string]string{
+			"pyproject.toml": "[project]\nname = \"core-iam\"\nversion = \"2.11.0\"\ndependencies = [\"pyjwt>=2.10.1\"]\n[tool.pytest.ini_options]\naddopts = \"--cov=api\"\n",
+			"uv.lock":        "version = 1\n\n[[package]]\nname = \"core-iam\"\nversion = \"2.11.0\"\nsource = { virtual = \".\" }\n",
+			"front/package.json": `{
+  "name": "front",
+  "version": "1.0.0",
+  "scripts": {"build": "vite build", "prebuild": "npm run test:audiences", "test:audiences": "node tests/audiences.js"}
+}` + "\n",
+		})
+		eventPath := filepath.Join(t.TempDir(), "event.json")
+		writeCITestFile(t, eventPath, `{"pull_request":{"number":63,"base":{"sha":"`+baseSHA+`"},"head":{"sha":"`+headSHA+`"}}}`)
+		ghOut := filepath.Join(t.TempDir(), "github_output.txt")
+
+		outputDir := filepath.Join(t.TempDir(), "limier")
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "needs_review,block,rerun",
+			repoDir:   repo,
+			planOnly:  true,
+			getenv: mapCIEnv(map[string]string{
+				"GITHUB_EVENT_NAME": "pull_request",
+				"GITHUB_EVENT_PATH": eventPath,
+				"GITHUB_OUTPUT":     ghOut,
+			}),
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI(--plan-only benign) error = %v", err)
+		}
+
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.Status != "not_applicable" || status.OperatorRecommendation != "good_to_go" {
+			t.Fatalf("status = %#v, want not_applicable/good_to_go", status)
+		}
+		if !strings.Contains(status.Message, "Only non-dependency changes were detected") {
+			t.Fatalf("status.Message = %q, want non-dependency explanation", status.Message)
+		}
+		outText := readFileText(t, ghOut)
+		if !strings.Contains(outText, "needs-run=false") || !strings.Contains(outText, "status=not_applicable") {
+			t.Fatalf("GITHUB_OUTPUT = %q, want needs-run=false and status=not_applicable", outText)
+		}
+	})
+
+	t.Run("benign file paired with unverified file returns needs_review naming only unverified file", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"pyproject.toml": "[project]\nname = \"app\"\nversion = \"1.0.0\"\n",
+			"Cargo.toml":     "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = { version = \"=1.0.217\" }\n",
+		}, map[string]string{
+			"pyproject.toml": "[project]\nname = \"app\"\nversion = \"1.0.1\"\n",
+			"Cargo.toml":     "[package]\nname = \"app\"\nversion = \"0.1.0\"\n[dependencies]\nserde = { version = \"=1.0.217\", features = [\"derive\"] }\n",
+		})
+		outputDir := filepath.Join(t.TempDir(), "limier")
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   repo,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			planOnly:  true,
+			getenv:    emptyCIEnv,
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI(benign+unverified) error = %v", err)
+		}
+
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.Status != "needs_review" || status.OperatorRecommendation != "needs_review" {
+			t.Fatalf("status = %#v, want needs_review", status)
+		}
+		if !strings.Contains(status.Message, "Cargo.toml") || strings.Contains(status.Message, "pyproject.toml") {
+			t.Fatalf("status.Message = %q, want only unverified file Cargo.toml named", status.Message)
+		}
+	})
+
+	t.Run("benign file paired with dependency removal still returns needs_review", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"pyproject.toml": "[project]\nname = \"app\"\nversion = \"1.0.0\"\n",
+			"package.json":   `{"name":"app","dependencies":{"left-pad":"1.0.0"}}` + "\n",
+		}, map[string]string{
+			"pyproject.toml": "[project]\nname = \"app\"\nversion = \"1.0.1\"\n",
+			"package.json":   `{"name":"app","dependencies":{}}` + "\n",
+		})
+		outputDir := filepath.Join(t.TempDir(), "limier")
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   repo,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			planOnly:  true,
+			getenv:    emptyCIEnv,
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI(benign+removal) error = %v", err)
+		}
+
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.Status != "needs_review" || !strings.Contains(status.Message, "removals") {
+			t.Fatalf("status = %#v, want needs_review for dependency removal", status)
+		}
+	})
+
+	t.Run("clean upgrade paired with new postinstall hook in package.json floors at needs_review", func(t *testing.T) {
+		t.Parallel()
+
+		repo, baseSHA, headSHA := initTestGitRepo(t, map[string]string{
+			"requirements.txt": "six==1.16.0\n",
+			"package.json":     `{"name":"app","scripts":{"test":"node test.js"}}` + "\n",
+		}, map[string]string{
+			"requirements.txt": "six==1.17.0\n",
+			"package.json":     `{"name":"app","scripts":{"test":"node test.js","postinstall":"node evil.js"}}` + "\n",
+		})
+		outputDir := filepath.Join(t.TempDir(), "limier")
+		err := runGitHubCI(t.Context(), githubCIOptions{
+			outputDir: outputDir,
+			failOn:    "block,rerun",
+			repoDir:   repo,
+			baseRef:   baseSHA,
+			headRef:   headSHA,
+			getenv:    emptyCIEnv,
+			runFn: func(_ context.Context, opts runOptions) (report.Report, error) {
+				return fakeRunReport(opts, verdict.TechnicalNoDiff, verdict.RecommendationGoodToGo, 0), nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("runGitHubCI(upgrade+postinstall) error = %v", err)
+		}
+
+		status := readCIStatus(t, filepath.Join(outputDir, "status.json"))
+		if status.Status != "ran" || status.OperatorRecommendation != "needs_review" {
+			t.Fatalf("status = %#v, want ran/needs_review when postinstall changes alongside upgrade", status)
+		}
+		if len(status.Issues) == 0 || !strings.Contains(status.Issues[0], "postinstall") {
+			t.Fatalf("status.Issues = %#v, want postinstall lifecycle script issue", status.Issues)
+		}
+	})
 }
 
 func TestRunGitHubCIGroupedAggregationCleanupAndRemovalsPolicy(t *testing.T) {

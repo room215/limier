@@ -77,6 +77,10 @@ func extractNPMChanges(changes []FileChange) Result {
 			}
 		}
 
+		// Flag changed install-time lifecycle hooks in package.json scripts even when
+		// paired with an otherwise clean dependency upgrade.
+		result.Issues = append(result.Issues, diffPackageJSONInstallHooks(mf.Path, baseDoc.raw, headDoc.raw)...)
+
 		nearbyUpgrades := nearestDirMatchSlice(path.Dir(mf.Path), lockUpgradesByDir)
 		lockByPkg := map[string][]Upgrade{}
 		for _, u := range nearbyUpgrades {
@@ -209,6 +213,76 @@ func extractNPMChanges(changes []FileChange) Result {
 type packageJSONDoc struct {
 	raw  map[string]any
 	deps map[string]string
+}
+
+func isNPMInstallTimeHook(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "preinstall", "install", "postinstall",
+		"preprepare", "prepare", "postprepare",
+		"prepublish",
+		"dependencies", "predependencies", "postdependencies",
+		"pnpm:devpreinstall":
+		return true
+	default:
+		return false
+	}
+}
+
+func diffPackageJSONInstallHooks(filePath string, baseRaw map[string]any, headRaw map[string]any) []Issue {
+	baseScriptsRaw, baseHas := baseRaw["scripts"]
+	headScriptsRaw, headHas := headRaw["scripts"]
+	if !baseHas && !headHas {
+		return nil
+	}
+	if baseHas == headHas && canonicalValuesEqual(baseScriptsRaw, headScriptsRaw) {
+		return nil
+	}
+
+	baseScripts, baseOK := parsePackageJSONScriptsSection(baseScriptsRaw, baseHas)
+	headScripts, headOK := parsePackageJSONScriptsSection(headScriptsRaw, headHas)
+	if !baseOK || !headOK {
+		return []Issue{{
+			Ecosystem: "npm",
+			File:      filePath,
+			Message:   fmt.Sprintf("package.json \"scripts\" section is malformed in %s", filePath),
+		}}
+	}
+
+	var issues []Issue
+	for _, name := range unionMapKeys(baseScripts, headScripts) {
+		if !isNPMInstallTimeHook(name) {
+			continue
+		}
+		bVal, inBase := baseScripts[name]
+		hVal, inHead := headScripts[name]
+		if inBase != inHead || bVal != hVal {
+			issues = append(issues, Issue{
+				Ecosystem: "npm",
+				File:      filePath,
+				Message:   fmt.Sprintf("package.json install-time lifecycle script %q changed in %s", name, filePath),
+			})
+		}
+	}
+	return issues
+}
+
+func parsePackageJSONScriptsSection(raw any, present bool) (map[string]string, bool) {
+	if !present || raw == nil {
+		return map[string]string{}, true
+	}
+	section, ok := raw.(map[string]any)
+	if !ok {
+		return nil, false
+	}
+	out := make(map[string]string, len(section))
+	for k, v := range section {
+		s, ok := v.(string)
+		if !ok {
+			return nil, false
+		}
+		out[k] = s
+	}
+	return out, true
 }
 
 func parsePackageJSONDoc(data []byte) (packageJSONDoc, error) {

@@ -41,6 +41,7 @@ type Result struct {
 	Issues          []Issue
 	Removals        []Removal
 	DependencyFiles []string
+	BenignFiles     []string
 	Warnings        []string
 	BaseSHA         string
 	HeadSHA         string
@@ -312,11 +313,12 @@ func ReadGitRegularFile(ctx context.Context, repoDir string, commitRef string, r
 // repository-relative policy, scenario, or fixture paths.
 func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result {
 	var (
-		npmChanges   []FileChange
-		pipChanges   []FileChange
-		cargoChanges []FileChange
-		depFilesSeen = map[string]struct{}{}
-		result       Result
+		npmChanges      []FileChange
+		pipChanges      []FileChange
+		cargoChanges    []FileChange
+		depFilesSeen    = map[string]struct{}{}
+		benignFilesSeen = map[string]bool{}
+		result          Result
 	)
 	policyPaths := normalizePolicyPaths(opts.PolicyPaths, true)
 	exactPolicyPaths := normalizePolicyPaths(opts.ExactPolicyPaths, false)
@@ -324,6 +326,7 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 	for _, change := range changes {
 		if change.OldMode == "160000" || change.NewMode == "160000" {
 			depFilesSeen[change.Path] = struct{}{}
+			benignFilesSeen[change.Path] = false
 			result.Issues = append(result.Issues, Issue{
 				File:    change.Path,
 				Message: fmt.Sprintf("git submodule changed: %s", change.Path),
@@ -339,6 +342,7 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 		depFilesSeen[change.Path] = struct{}{}
 
 		if change.OldMode == "120000" || change.NewMode == "120000" {
+			benignFilesSeen[change.Path] = false
 			result.Issues = append(result.Issues, Issue{
 				Ecosystem: c.ecosystem,
 				File:      change.Path,
@@ -348,6 +352,7 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 		}
 
 		if policyMatched {
+			benignFilesSeen[change.Path] = false
 			result.Issues = append(result.Issues, Issue{
 				File:    change.Path,
 				Message: fmt.Sprintf("configured Limier policy, scenario, or fixture path changed: %s", change.Path),
@@ -356,6 +361,7 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 
 		switch c.role {
 		case roleUnsupported:
+			benignFilesSeen[change.Path] = false
 			if !policyMatched {
 				result.Issues = append(result.Issues, Issue{
 					Ecosystem: c.ecosystem,
@@ -364,6 +370,13 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 				})
 			}
 		case roleManifest, roleLockfile:
+			if !policyMatched && change.Status == "M" && benignOnly(c.kind, change.BaseContent, change.HeadContent) {
+				if prev, exists := benignFilesSeen[change.Path]; !exists || prev {
+					benignFilesSeen[change.Path] = true
+				}
+			} else {
+				benignFilesSeen[change.Path] = false
+			}
 			switch c.ecosystem {
 			case "npm":
 				npmChanges = append(npmChanges, change)
@@ -379,7 +392,30 @@ func ExtractChangesWithOptions(changes []FileChange, opts ExtractOptions) Result
 	mergeResult(&result, extractPIPChanges(pipChanges))
 	mergeResult(&result, extractCargoChanges(cargoChanges))
 
+	// Defensively clear benign status for any file that produced an upgrade, issue, or removal.
+	for _, u := range result.Upgrades {
+		for _, sf := range u.SourceFiles {
+			benignFilesSeen[sf] = false
+		}
+	}
+	for _, issue := range result.Issues {
+		if issue.File != "" {
+			benignFilesSeen[issue.File] = false
+		}
+	}
+	for _, rem := range result.Removals {
+		if rem.File != "" {
+			benignFilesSeen[rem.File] = false
+		}
+	}
+
 	result.DependencyFiles = sortedKeys(depFilesSeen)
+	for filePath, benign := range benignFilesSeen {
+		if benign {
+			result.BenignFiles = append(result.BenignFiles, filePath)
+		}
+	}
+	sort.Strings(result.BenignFiles)
 	result.Upgrades = deduplicateAndSortUpgrades(result.Upgrades)
 	result.Issues = deduplicateAndSortIssues(result.Issues)
 	result.Removals = deduplicateAndSortRemovals(result.Removals)
