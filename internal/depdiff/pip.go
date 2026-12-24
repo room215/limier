@@ -8,6 +8,8 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	toml "github.com/pelletier/go-toml/v2"
 )
@@ -339,23 +341,26 @@ func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string) {
 		return map[string][]pipDepSpec{}, nil
 	}
 
-	rawLines := strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n")
+	rawLines := splitPythonLines(string(data))
 	var logicalLines []string
 	var buf strings.Builder
 	for _, line := range rawLines {
-		trimmed := strings.TrimSpace(line)
-		if strings.HasSuffix(trimmed, `\`) {
-			buf.WriteString(strings.TrimSpace(strings.TrimSuffix(trimmed, `\`)))
-			buf.WriteByte(' ')
+		if !strings.HasSuffix(line, `\`) || isFullLineComment(line) {
+			if isFullLineComment(line) {
+				// Match pip's join_lines: a full-line comment terminates any pending
+				// continuation and never absorbs the following line, even if it ends in '\'.
+				line = " " + line
+			}
+			if buf.Len() > 0 {
+				buf.WriteString(line)
+				logicalLines = append(logicalLines, buf.String())
+				buf.Reset()
+			} else {
+				logicalLines = append(logicalLines, line)
+			}
 			continue
 		}
-		if buf.Len() > 0 {
-			buf.WriteString(trimmed)
-			logicalLines = append(logicalLines, buf.String())
-			buf.Reset()
-		} else {
-			logicalLines = append(logicalLines, trimmed)
-		}
+		buf.WriteString(strings.Trim(line, `\`))
 	}
 	if buf.Len() > 0 {
 		logicalLines = append(logicalLines, buf.String())
@@ -370,7 +375,8 @@ func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string) {
 		if line == "" {
 			continue
 		}
-		// Allowlist approach for '-' lines: record ALL changed '-' lines (including -r, -c, -e, -i, --index-url, --no-binary, --config-settings).
+		// Allowlist approach for '-' lines: record ALL changed '-' lines in order
+		// (including -r, -c, -e, -i, --index-url, --no-binary, --only-binary, --config-settings).
 		if strings.HasPrefix(line, "-") {
 			dashLines = append(dashLines, strings.Join(strings.Fields(line), " "))
 			continue
@@ -396,15 +402,51 @@ func parseRequirementsTXT(data []byte) (map[string][]pipDepSpec, []string) {
 		deps[key] = append(deps[key], spec)
 	}
 
-	sort.Strings(dashLines)
 	return deps, dashLines
 }
 
+func splitPythonLines(s string) []string {
+	var lines []string
+	start := 0
+	for i := 0; i < len(s); {
+		r, size := utf8.DecodeRuneInString(s[i:])
+		if isPythonLineBreak(r) {
+			lines = append(lines, s[start:i])
+			i += size
+			if r == '\r' && i < len(s) && s[i] == '\n' {
+				i++
+			}
+			start = i
+			continue
+		}
+		i += size
+	}
+	if start < len(s) {
+		lines = append(lines, s[start:])
+	}
+	return lines
+}
+
+func isPythonLineBreak(r rune) bool {
+	switch r {
+	case '\n', '\r', '\v', '\f', '\x1c', '\x1d', '\x1e', '\u0085', '\u2028', '\u2029':
+		return true
+	default:
+		return false
+	}
+}
+
+func isFullLineComment(line string) bool {
+	return strings.HasPrefix(strings.TrimLeftFunc(line, unicode.IsSpace), "#")
+}
+
 func stripInlineHashComment(line string) string {
-	for i := 0; i < len(line); i++ {
-		if line[i] == '#' && (i == 0 || line[i-1] == ' ' || line[i-1] == '\t') {
+	prevSpace := true
+	for i, r := range line {
+		if r == '#' && prevSpace {
 			return line[:i]
 		}
+		prevSpace = unicode.IsSpace(r)
 	}
 	return line
 }

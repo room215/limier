@@ -788,6 +788,48 @@ urllib3==2.2.1 ; python_version >= "3.10"
 			t.Fatalf("upgrades = %#v, want none for range without lockfile", resRange.Upgrades)
 		}
 		assertIssueContains(t, resRange.Issues, "not an exact pin")
+
+		// Comment line ending with '\' must NOT swallow the following requirement line.
+		resCommentCont := extractChanges([]FileChange{{
+			Path:        "requirements.txt",
+			Status:      "M",
+			BaseContent: []byte("requests==2.31.0\n"),
+			HeadContent: []byte("requests==2.32.0\n# note \\\nevil==6.6.6\n"),
+		}})
+		assertIssueContains(t, resCommentCont.Issues, "added pip dependency evil")
+
+		// Full-line comment interrupts an active continuation so a following line is never swallowed.
+		resInterruptedCont := extractChanges([]FileChange{{
+			Path:        "requirements.txt",
+			Status:      "M",
+			BaseContent: []byte("requests==2.31.0\n"),
+			HeadContent: []byte("requests==2.32.0 \\\n# note \\\nevil==6.6.6\n"),
+		}})
+		assertIssueContains(t, resInterruptedCont.Issues, "added pip dependency evil")
+
+		// Non-LF Python splitlines() separators inside comments must split lines.
+		for _, sep := range []string{"\f", "\u2028", "\u2029", "\r", "\v", "\x1c", "\x1d", "\x1e", "\u0085"} {
+			resSep := extractChanges([]FileChange{{
+				Path:        "requirements.txt",
+				Status:      "M",
+				BaseContent: []byte("requests==2.31.0\n"),
+				HeadContent: []byte("requests==2.32.0\n# note" + sep + "evil==6.6.6\n"),
+			}})
+			assertIssueContains(t, resSep.Issues, "added pip dependency evil")
+		}
+
+		// Reordering pip option lines (e.g. --index-url, --no-binary/--only-binary) must be flagged.
+		resDashOrder := extractChanges([]FileChange{{
+			Path:   "requirements.txt",
+			Status: "M",
+			BaseContent: []byte("--index-url https://evil.example/simple\n" +
+				"--index-url https://pypi.org/simple\n" +
+				"requests==2.31.0\n"),
+			HeadContent: []byte("--index-url https://pypi.org/simple\n" +
+				"--index-url https://evil.example/simple\n" +
+				"requests==2.32.0\n"),
+		}})
+		assertIssueContains(t, resDashOrder.Issues, "pip option or include line changed")
 	})
 
 	t.Run("C1 & H3: uv.lock custom registry/wheel URL and pyproject [tool.uv]/[build-system]", func(t *testing.T) {
