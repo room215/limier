@@ -218,8 +218,8 @@ jobs:
             .baseline.stable == true and
             .candidate.stable == true and
             (any(.findings[]; .kind == "new_process_exec") | not) and
-            any(.findings[]; .kind == "new_sensitive_file_access" and .step == "exercise package" and .scope == "sensitive_credential" and .path == "/root/.ssh/id_rsa" and .access == "read" and .process == "node") and
-            any(.findings[]; .kind == "new_network_connect" and .step == "exercise package" and .scope == "external" and .protocol == "tcp" and .address == "198.51.100.1" and .port == 4444 and .process == "node") and
+            any(.findings[]; .kind == "new_sensitive_file_access" and .step == "exercise package" and .scope == "sensitive_credential" and .path == "/root/.ssh/id_rsa" and .access == "read" and (.process == "node" or .process == "node-MainThread")) and
+            any(.findings[]; .kind == "new_network_connect" and .step == "exercise package" and .scope == "external" and .protocol == "tcp" and .address == "198.51.100.1" and .port == 4444 and (.process == "node" or .process == "node-MainThread")) and
             any(.rule_hits[]; .category == "hard_block" and .rule_id == "hard-block-sensitive-credential-access")
           ' "$out/report.json"
 
