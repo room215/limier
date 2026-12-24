@@ -830,6 +830,81 @@ urllib3==2.2.1 ; python_version >= "3.10"
 				"requests==2.32.0\n"),
 		}})
 		assertIssueContains(t, resDashOrder.Issues, "pip option or include line changed")
+
+		// Backslash followed by trailing spaces is NOT a continuation in pip.
+		resTrailingSpaceSlash := extractChanges([]FileChange{{
+			Path:        "requirements.txt",
+			Status:      "M",
+			BaseContent: []byte("requests==2.31.0\n"),
+			HeadContent: []byte("requests==2.32.0 \\   \nevil==6.6.6\n"),
+		}})
+		assertIssueContains(t, resTrailingSpaceSlash.Issues, "added pip dependency evil")
+
+		// UTF-8 BOM must be stripped before comment detection so a BOM-prefixed comment
+		// ending with '\' cannot swallow the following line.
+		resUTF8BOM := extractChanges([]FileChange{{
+			Path:        "requirements.txt",
+			Status:      "M",
+			BaseContent: []byte("\xef\xbb\xbf# deps\nrequests==2.31.0\n"),
+			HeadContent: []byte("\xef\xbb\xbf# deps #\\\nevil==6.6.6\nrequests==2.32.0\n"),
+		}})
+		assertIssueContains(t, resUTF8BOM.Issues, "added pip dependency evil")
+
+		// Non-UTF-8 BOM (UTF-16/UTF-32), PEP 263 non-UTF-8 coding declarations (latin-1, utf-7),
+		// and invalid UTF-8 bytes must fail closed with a parse issue.
+		for _, tc := range []struct {
+			name string
+			head []byte
+			want string
+		}{
+			{
+				name: "utf-16 LE BOM",
+				head: []byte{0xff, 0xfe, 'r', 0x00},
+				want: "non-UTF-8 BOM",
+			},
+			{
+				name: "utf-32 BE BOM",
+				head: []byte{0x00, 0x00, 0xfe, 0xff, 0x00, 0x00, 0x00, 'r'},
+				want: "non-UTF-8 BOM",
+			},
+			{
+				name: "latin-1 coding comment with C3 85",
+				head: []byte("# -*- coding: latin-1 -*-\nrequests==2.32.0\n# note \xc3\x85evil==6.6.6\n"),
+				want: "non-UTF-8 encoding declaration",
+			},
+			{
+				name: "utf-7 coding comment",
+				head: []byte("# coding: utf-7\nrequests==2.32.0\n# note+AAo-evil==6.6.6\n"),
+				want: "non-UTF-8 encoding declaration",
+			},
+			{
+				name: "invalid UTF-8 raw 0x85 byte",
+				head: []byte("requests==2.32.0\n# note \x85evil==6.6.6\n"),
+				want: "invalid UTF-8 bytes",
+			},
+		} {
+			resEnc := extractChanges([]FileChange{{
+				Path:        "requirements.txt",
+				Status:      "M",
+				BaseContent: []byte("requests==2.31.0\n"),
+				HeadContent: tc.head,
+			}})
+			if len(resEnc.Upgrades) != 0 {
+				t.Fatalf("%s: upgrades = %#v, want none on encoding error", tc.name, resEnc.Upgrades)
+			}
+			assertIssueContains(t, resEnc.Issues, tc.want)
+		}
+
+		// Valid UTF-8 coding comment (e.g. # -*- coding: utf-8 -*-) remains allowed.
+		resUTF8Coding := extractChanges([]FileChange{{
+			Path:        "requirements.txt",
+			Status:      "M",
+			BaseContent: []byte("# -*- coding: utf-8 -*-\nrequests==2.31.0\n"),
+			HeadContent: []byte("# -*- coding: utf-8 -*-\nrequests==2.32.0\n"),
+		}})
+		if len(resUTF8Coding.Issues) != 0 || len(resUTF8Coding.Upgrades) != 1 {
+			t.Fatalf("resUTF8Coding = %#v, want 1 clean upgrade and 0 issues", resUTF8Coding)
+		}
 	})
 
 	t.Run("C1 & H3: uv.lock custom registry/wheel URL and pyproject [tool.uv]/[build-system]", func(t *testing.T) {
