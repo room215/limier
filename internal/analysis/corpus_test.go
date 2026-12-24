@@ -10,7 +10,7 @@ import (
 	"github.com/room215/limier/internal/report"
 	"github.com/room215/limier/internal/rules"
 	"github.com/room215/limier/internal/verdict"
-	"gopkg.in/yaml.v3"
+	"go.yaml.in/yaml/v4"
 )
 
 type corpusCase struct {

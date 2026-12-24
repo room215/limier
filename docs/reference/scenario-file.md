@@ -16,7 +16,7 @@ It answers questions like:
 version: 1
 name: npm dependency review
 repeats: 2
-image: node:22
+image: node:26
 workdir: /workspace
 network:
   mode: default
@@ -54,8 +54,8 @@ Optional. Docker image to use for the fixture.
 
 If omitted, Limier uses the adapter default:
 
-- `npm`: `node:22`
-- `pip`: `python:3.12`
+- `npm`: `node:26`
+- `pip`: `python:3.15`
 - `cargo`: `rust:1`
 
 ### `workdir`

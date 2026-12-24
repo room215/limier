@@ -431,7 +431,7 @@ func (a *fakeAdapter) Ecosystem() string {
 }
 
 func (a *fakeAdapter) DefaultImage() string {
-	return "alpine:3.20"
+	return "alpine:3.25"
 }
 
 func (a *fakeAdapter) PrepareWorkspace(context.Context, string, adapter.DependencySpec) (adapter.PreparedWorkspace, error) {

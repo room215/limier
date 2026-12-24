@@ -36,7 +36,7 @@ func (pipAdapter) Ecosystem() string {
 }
 
 func (pipAdapter) DefaultImage() string {
-	return "python:3.12"
+	return "python:3.15"
 }
 
 func (pipAdapter) PrepareWorkspace(_ context.Context, workspace string, spec adapter.DependencySpec) (adapter.PreparedWorkspace, error) {

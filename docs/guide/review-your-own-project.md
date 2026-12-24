@@ -43,7 +43,7 @@ Here is a minimal `npm` example:
 version: 1
 name: npm dependency review
 repeats: 2
-image: node:22
+image: node:26
 workdir: /workspace
 network:
   mode: default
