@@ -62,6 +62,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		hasBTF := btfErr == nil
 		hasUDPSend4 = hasBTF && linuxKernelHasSymbol("udp_sendmsg")
 		hasSecOpen = hasBTF && linuxKernelHasSymbol("security_file_open")
+		t.Logf("eBPF detection capabilities: btf=%t udp_sendmsg=%t security_file_open=%t", hasBTF, hasUDPSend4, hasSecOpen)
 	}
 
 	rulesPath, cleanupRules, err := preset.ResolveRules("preset:default")
@@ -1025,7 +1026,6 @@ func linuxKernelHasSymbol(symbol string) bool {
 			}
 		}
 		_ = f.Close()
-		return false
 	}
 
 	return false
