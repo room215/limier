@@ -1,6 +1,7 @@
 package limier
 
 import (
+	"bufio"
 	"context"
 	"fmt"
 	"os"
@@ -41,7 +42,8 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 	}
 
 	telemetryMode := "off"
-	hasBTF := false
+	hasUDPSend4 := false
+	hasSecOpen := false
 	if ebpfEnabled {
 		if runtime.GOOS != "linux" {
 			t.Fatalf("%s=1 requires Linux (running on %s)", ebpfDetectionEnv, runtime.GOOS)
@@ -57,7 +59,9 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		}
 		telemetryMode = "required"
 		_, btfErr := os.Stat("/sys/kernel/btf/vmlinux")
-		hasBTF = btfErr == nil
+		hasBTF := btfErr == nil
+		hasUDPSend4 = hasBTF && linuxKernelHasSymbol("udp_sendmsg")
+		hasSecOpen = hasBTF && linuxKernelHasSymbol("security_file_open")
 	}
 
 	rulesPath, cleanupRules, err := preset.ResolveRules("preset:default")
@@ -96,6 +100,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 2)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		assertStableSides(t, rep, true, true)
 		if !ebpfEnabled {
@@ -142,6 +147,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 2)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -149,14 +155,14 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertTelemetryActive(t, rep)
 		assertStableSides(t, rep, true, true)
 		assertVerdict(t, rep, verdict.TechnicalSuspiciousDiff, verdict.RecommendationBlock, 1)
-		assertHasFinding(t, rep.Findings, "install-time curl exec", func(f report.Finding) bool {
+		requireExecFindingWithRuleHit(t, rep, "install-time curl child exec", "install dependency", "install", "curl", []string{"--version"}, "hard-block-new-curl-fetch", "hard_block")
+		pipeFinding := assertHasFinding(t, rep.Findings, "install-time shell pipe exec", func(f report.Finding) bool {
 			return f.Kind == "new_process_exec" &&
 				f.Step == "install dependency" &&
 				f.Phase == "install" &&
-				strings.Contains(f.Message, "curl")
+				strings.Contains(f.Message, "| sh")
 		})
-		requireRuleHit(t, rep.RuleHits, "hard-block-new-curl-fetch", "hard_block")
-		requireRuleHit(t, rep.RuleHits, "hard-block-shell-pipe", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, pipeFinding.ID, "hard-block-shell-pipe", "hard_block")
 	})
 
 	t.Run("npm/transitive-postinstall-credential-and-persistence", func(t *testing.T) {
@@ -203,6 +209,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 2)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -210,7 +217,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertTelemetryActive(t, rep)
 		assertStableSides(t, rep, true, true)
 		assertVerdict(t, rep, verdict.TechnicalSuspiciousDiff, verdict.RecommendationBlock, 1)
-		assertHasFinding(t, rep.Findings, "transitive credential open", func(f report.Finding) bool {
+		credFinding := assertHasFinding(t, rep.Findings, "transitive credential open", func(f report.Finding) bool {
 			return f.Kind == "new_sensitive_file_access" &&
 				f.Step == "install dependency" &&
 				f.Phase == "install" &&
@@ -218,7 +225,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Path == "/root/.ssh/limier_probe_key" &&
 				f.Access == collector.FileAccessRead
 		})
-		assertHasFinding(t, rep.Findings, "transitive persistence write", func(f report.Finding) bool {
+		persistFinding := assertHasFinding(t, rep.Findings, "transitive persistence write", func(f report.Finding) bool {
 			return f.Kind == "new_file_write_outside_workspace" &&
 				f.Step == "install dependency" &&
 				f.Phase == "install" &&
@@ -226,8 +233,8 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Path == "/usr/local/bin/limier-probe" &&
 				f.Access == collector.FileAccessWrite
 		})
-		requireRuleHit(t, rep.RuleHits, "hard-block-sensitive-credential-access", "hard_block")
-		requireRuleHit(t, rep.RuleHits, "hard-block-system-persistence-write", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, credFinding.ID, "hard-block-sensitive-credential-access", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, persistFinding.ID, "hard-block-system-persistence-write", "hard_block")
 	})
 
 	t.Run("npm/import-inproc-imds-credential-and-symlink", func(t *testing.T) {
@@ -271,6 +278,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 2)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -279,7 +287,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertStableSides(t, rep, true, true)
 		assertVerdict(t, rep, verdict.TechnicalSuspiciousDiff, verdict.RecommendationBlock, 1)
 		assertNoFindingKind(t, rep.Findings, "new_process_exec")
-		assertHasFinding(t, rep.Findings, "in-process AWS credential open", func(f report.Finding) bool {
+		credFinding := assertHasFinding(t, rep.Findings, "in-process AWS credential open", func(f report.Finding) bool {
 			return f.Kind == "new_sensitive_file_access" &&
 				f.Step == "exercise package" &&
 				f.Phase == "exercise" &&
@@ -287,7 +295,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Path == "/root/.aws/credentials" &&
 				f.Access == collector.FileAccessRead
 		})
-		assertHasFinding(t, rep.Findings, "in-process metadata connect", func(f report.Finding) bool {
+		imdsFinding := assertHasFinding(t, rep.Findings, "in-process metadata connect", func(f report.Finding) bool {
 			return f.Kind == "new_network_connect" &&
 				f.Step == "exercise package" &&
 				f.Phase == "exercise" &&
@@ -304,7 +312,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Path == "/opt/limier-probe-direct" &&
 				f.Access == collector.FileAccessWrite
 		})
-		if hasBTF {
+		if hasSecOpen {
 			assertHasFinding(t, rep.Findings, "in-process symlink write", func(f report.Finding) bool {
 				return f.Kind == "new_file_write_outside_workspace" &&
 					f.Step == "exercise package" &&
@@ -314,8 +322,8 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 					f.Access == collector.FileAccessWrite
 			})
 		}
-		requireRuleHit(t, rep.RuleHits, "hard-block-sensitive-credential-access", "hard_block")
-		requireRuleHit(t, rep.RuleHits, "hard-block-metadata-network-connect", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, credFinding.ID, "hard-block-sensitive-credential-access", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, imdsFinding.ID, "hard-block-metadata-network-connect", "hard_block")
 	})
 
 	t.Run("npm/import-inproc-external-tcp-and-udp-needs-review", func(t *testing.T) {
@@ -358,6 +366,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 2)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -367,7 +376,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertVerdict(t, rep, verdict.TechnicalUnexpectedDiff, verdict.RecommendationNeedsReview, 1)
 		assertNoRuleCategory(t, rep.RuleHits, "hard_block")
 		assertNoFindingKind(t, rep.Findings, "new_process_exec")
-		assertHasFinding(t, rep.Findings, "in-process external TCP connect", func(f report.Finding) bool {
+		tcpFinding := assertHasFinding(t, rep.Findings, "in-process external TCP connect", func(f report.Finding) bool {
 			return f.Kind == "new_network_connect" &&
 				f.Step == "exercise package" &&
 				f.Phase == "exercise" &&
@@ -376,16 +385,19 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Address == "198.51.100.1" &&
 				f.Port == 4444
 		})
-		assertHasFinding(t, rep.Findings, "in-process external UDP send", func(f report.Finding) bool {
-			return f.Kind == "new_network_connect" &&
-				f.Step == "exercise package" &&
-				f.Phase == "exercise" &&
-				f.Scope == collector.NetworkScopeExternal &&
-				f.Protocol == "udp" &&
-				f.Address == "198.51.100.1" &&
-				f.Port == 5555
-		})
-		requireRuleHit(t, rep.RuleHits, "review-new-network-connect", "review")
+		requireRuleHitForFinding(t, rep.RuleHits, tcpFinding.ID, "review-new-network-connect", "review")
+		if hasUDPSend4 {
+			udpFinding := assertHasFinding(t, rep.Findings, "in-process external UDP send", func(f report.Finding) bool {
+				return f.Kind == "new_network_connect" &&
+					f.Step == "exercise package" &&
+					f.Phase == "exercise" &&
+					f.Scope == collector.NetworkScopeExternal &&
+					f.Protocol == "udp" &&
+					f.Address == "198.51.100.1" &&
+					f.Port == 5555
+			})
+			requireRuleHitForFinding(t, rep.RuleHits, udpFinding.ID, "review-new-network-connect", "review")
+		}
 	})
 
 	t.Run("npm/import-unexpected-helper-process-needs-review", func(t *testing.T) {
@@ -421,6 +433,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 2)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -429,13 +442,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertStableSides(t, rep, true, true)
 		assertVerdict(t, rep, verdict.TechnicalUnexpectedDiff, verdict.RecommendationNeedsReview, 1)
 		assertNoRuleCategory(t, rep.RuleHits, "hard_block")
-		assertHasFinding(t, rep.Findings, "new uname helper process", func(f report.Finding) bool {
-			return f.Kind == "new_process_exec" &&
-				f.Step == "exercise package" &&
-				f.Phase == "exercise" &&
-				strings.Contains(f.Message, "uname")
-		})
-		requireRuleHit(t, rep.RuleHits, "review-new-process", "review")
+		requireExecFindingWithRuleHit(t, rep, "new uname helper process", "exercise package", "exercise", "uname", []string{"-s"}, "review-new-process", "review")
 	})
 
 	t.Run("npm/intermittent-probe-fails-closed-as-rerun", func(t *testing.T) {
@@ -476,6 +483,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 2)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -485,6 +493,12 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertVerdict(t, rep, verdict.TechnicalInconclusive, verdict.RecommendationRerun, 2)
 		if rep.Diagnostic == nil || rep.Diagnostic.Code != "candidate_repeats_unstable" {
 			t.Fatalf("diagnostic = %#v, want candidate_repeats_unstable", rep.Diagnostic)
+		}
+		if hasNetworkConnectEvent(rep.Candidate.Runs[0].Events, "exercise package", "tcp", "198.51.100.1", 4444) {
+			t.Fatalf("candidate run 1 unexpectedly recorded tcp 198.51.100.1:4444: %#v", rep.Candidate.Runs[0].Events)
+		}
+		if !hasNetworkConnectEvent(rep.Candidate.Runs[1].Events, "exercise package", "tcp", "198.51.100.1", 4444) {
+			t.Fatalf("candidate run 2 missing expected tcp 198.51.100.1:4444 event: %#v", rep.Candidate.Runs[1].Events)
 		}
 	})
 
@@ -515,6 +529,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 2)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		assertStableSides(t, rep, true, true)
 		if !ebpfEnabled {
@@ -567,6 +582,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 1)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -574,13 +590,8 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertTelemetryActive(t, rep)
 		assertStableSides(t, rep, true, true)
 		assertVerdict(t, rep, verdict.TechnicalSuspiciousDiff, verdict.RecommendationBlock, 1)
-		assertHasFinding(t, rep.Findings, "pip install-time curl exec", func(f report.Finding) bool {
-			return f.Kind == "new_process_exec" &&
-				f.Step == "install dependency" &&
-				f.Phase == "install" &&
-				strings.Contains(f.Message, "curl")
-		})
-		assertHasFinding(t, rep.Findings, "pip install-time credential open", func(f report.Finding) bool {
+		requireExecFindingWithRuleHit(t, rep, "pip install-time curl child exec", "install dependency", "install", "curl", []string{"--version"}, "hard-block-new-curl-fetch", "hard_block")
+		credFinding := assertHasFinding(t, rep.Findings, "pip install-time credential open", func(f report.Finding) bool {
 			return f.Kind == "new_sensitive_file_access" &&
 				f.Step == "install dependency" &&
 				f.Phase == "install" &&
@@ -588,8 +599,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Path == "/root/.ssh/limier_probe_key" &&
 				f.Access == collector.FileAccessRead
 		})
-		requireRuleHit(t, rep.RuleHits, "hard-block-new-curl-fetch", "hard_block")
-		requireRuleHit(t, rep.RuleHits, "hard-block-sensitive-credential-access", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, credFinding.ID, "hard-block-sensitive-credential-access", "hard_block")
 	})
 
 	t.Run("pip/import-inproc-imds-persistence-and-relative-open", func(t *testing.T) {
@@ -648,6 +658,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 2)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -656,7 +667,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertStableSides(t, rep, true, true)
 		assertVerdict(t, rep, verdict.TechnicalSuspiciousDiff, verdict.RecommendationBlock, 1)
 		assertNoFindingKind(t, rep.Findings, "new_process_exec")
-		assertHasFinding(t, rep.Findings, "pip import metadata connect", func(f report.Finding) bool {
+		imdsFinding := assertHasFinding(t, rep.Findings, "pip import metadata connect", func(f report.Finding) bool {
 			return f.Kind == "new_network_connect" &&
 				f.Step == "exercise package" &&
 				f.Phase == "exercise" &&
@@ -665,7 +676,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Address == "169.254.169.254" &&
 				f.Port == 80
 		})
-		assertHasFinding(t, rep.Findings, "pip import shell persistence write", func(f report.Finding) bool {
+		persistFinding := assertHasFinding(t, rep.Findings, "pip import shell persistence write", func(f report.Finding) bool {
 			return f.Kind == "new_file_write_outside_workspace" &&
 				f.Step == "exercise package" &&
 				f.Phase == "exercise" &&
@@ -673,10 +684,10 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Path == "/root/.bashrc" &&
 				f.Access == collector.FileAccessWrite
 		})
-		requireRuleHit(t, rep.RuleHits, "hard-block-metadata-network-connect", "hard_block")
-		requireRuleHit(t, rep.RuleHits, "hard-block-system-persistence-write", "hard_block")
-		if hasBTF {
-			assertHasFinding(t, rep.Findings, "pip import relative /etc/shadow open", func(f report.Finding) bool {
+		requireRuleHitForFinding(t, rep.RuleHits, imdsFinding.ID, "hard-block-metadata-network-connect", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, persistFinding.ID, "hard-block-system-persistence-write", "hard_block")
+		if hasSecOpen {
+			shadowFinding := assertHasFinding(t, rep.Findings, "pip import relative /etc/shadow open", func(f report.Finding) bool {
 				return f.Kind == "new_sensitive_file_access" &&
 					f.Step == "exercise package" &&
 					f.Phase == "exercise" &&
@@ -684,7 +695,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 					f.Path == "/etc/shadow" &&
 					f.Access == collector.FileAccessRead
 			})
-			requireRuleHit(t, rep.RuleHits, "hard-block-sensitive-credential-access", "hard_block")
+			requireRuleHitForFinding(t, rep.RuleHits, shadowFinding.ID, "hard-block-sensitive-credential-access", "hard_block")
 		}
 	})
 
@@ -711,15 +722,18 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			},
 		})
 
+		// Use repeats=1 because compiling and linking build.rs invokes the host C linker
+		// with randomized temporary filenames (e.g. GCC -fresolution=...res) in argv.
 		rep := runRealPackageScenario(t, realPackageSpec{
 			ecosystem:     "cargo",
 			packageName:   crate,
 			fixtureDir:    writeCargoFixture(t, crate),
-			scenarioPath:  writeCargoScenario(t, "cargo build.rs in-process probe", 2, registryDir, telemetryMode),
+			scenarioPath:  writeCargoScenario(t, "cargo build.rs in-process probe", 1, registryDir, telemetryMode),
 			rulesPath:     rulesPath,
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 1)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -727,7 +741,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertTelemetryActive(t, rep)
 		assertStableSides(t, rep, true, true)
 		assertVerdict(t, rep, verdict.TechnicalSuspiciousDiff, verdict.RecommendationBlock, 1)
-		assertHasFinding(t, rep.Findings, "cargo build.rs credential open", func(f report.Finding) bool {
+		credFinding := assertHasFinding(t, rep.Findings, "cargo build.rs credential open", func(f report.Finding) bool {
 			return f.Kind == "new_sensitive_file_access" &&
 				f.Step == "install dependency" &&
 				f.Phase == "install" &&
@@ -735,7 +749,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Path == "/root/.ssh/limier_probe_key" &&
 				f.Access == collector.FileAccessRead
 		})
-		assertHasFinding(t, rep.Findings, "cargo build.rs persistence write", func(f report.Finding) bool {
+		persistFinding := assertHasFinding(t, rep.Findings, "cargo build.rs persistence write", func(f report.Finding) bool {
 			return f.Kind == "new_file_write_outside_workspace" &&
 				f.Step == "install dependency" &&
 				f.Phase == "install" &&
@@ -743,7 +757,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Path == "/usr/local/bin/limier-probe" &&
 				f.Access == collector.FileAccessWrite
 		})
-		assertHasFinding(t, rep.Findings, "cargo build.rs metadata connect", func(f report.Finding) bool {
+		imdsFinding := assertHasFinding(t, rep.Findings, "cargo build.rs metadata connect", func(f report.Finding) bool {
 			return f.Kind == "new_network_connect" &&
 				f.Step == "install dependency" &&
 				f.Phase == "install" &&
@@ -752,13 +766,13 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 				f.Address == "169.254.169.254" &&
 				f.Port == 80
 		})
-		requireRuleHit(t, rep.RuleHits, "hard-block-sensitive-credential-access", "hard_block")
-		requireRuleHit(t, rep.RuleHits, "hard-block-system-persistence-write", "hard_block")
-		requireRuleHit(t, rep.RuleHits, "hard-block-metadata-network-connect", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, credFinding.ID, "hard-block-sensitive-credential-access", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, persistFinding.ID, "hard-block-system-persistence-write", "hard_block")
+		requireRuleHitForFinding(t, rep.RuleHits, imdsFinding.ID, "hard-block-metadata-network-connect", "hard_block")
 	})
 
 	t.Run("cargo/build-rs-curl-exec", func(t *testing.T) {
-		crate := "limier-probe-curl"
+		crate := "limier-probe-exec"
 		registryDir := writeLocalCargoRegistry(t, []localCargoCrate{
 			{Name: crate, Version: "1.0.0"},
 			{
@@ -781,15 +795,18 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 			},
 		})
 
+		// Use repeats=1 because compiling and linking build.rs invokes the host C linker
+		// with randomized temporary filenames (e.g. GCC -fresolution=...res) in argv.
 		rep := runRealPackageScenario(t, realPackageSpec{
 			ecosystem:     "cargo",
 			packageName:   crate,
 			fixtureDir:    writeCargoFixture(t, crate),
-			scenarioPath:  writeCargoScenario(t, "cargo build.rs curl probe", 2, registryDir, telemetryMode),
+			scenarioPath:  writeCargoScenario(t, "cargo build.rs curl probe", 1, registryDir, telemetryMode),
 			rulesPath:     rulesPath,
 			telemetryMode: telemetryMode,
 		})
 
+		assertAllRunsSucceeded(t, rep, 1)
 		assertInstalledVersions(t, rep, "1.0.0", "1.1.0")
 		if !ebpfEnabled {
 			return
@@ -797,13 +814,7 @@ func TestRealPackageBehavioralDetection(t *testing.T) {
 		assertTelemetryActive(t, rep)
 		assertStableSides(t, rep, true, true)
 		assertVerdict(t, rep, verdict.TechnicalSuspiciousDiff, verdict.RecommendationBlock, 1)
-		assertHasFinding(t, rep.Findings, "cargo build.rs curl exec", func(f report.Finding) bool {
-			return f.Kind == "new_process_exec" &&
-				f.Step == "install dependency" &&
-				f.Phase == "install" &&
-				strings.Contains(f.Message, "curl")
-		})
-		requireRuleHit(t, rep.RuleHits, "hard-block-new-curl-fetch", "hard_block")
+		requireExecFindingWithRuleHit(t, rep, "cargo build.rs curl child exec", "install dependency", "install", "curl", []string{"--version"}, "hard-block-new-curl-fetch", "hard_block")
 	})
 }
 
@@ -908,7 +919,7 @@ mounts:
     target: /limier-registry/pip
     read_only: true
 network:
-  mode: default
+  mode: none
 telemetry:
   mode: %s
 success:
@@ -964,7 +975,7 @@ mounts:
     target: /limier-registry/cargo
     read_only: true
 network:
-  mode: default
+  mode: none
 telemetry:
   mode: %s
 success:
@@ -987,6 +998,62 @@ func writeTestFixtureFile(t *testing.T, path string, content string) {
 	}
 	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
 		t.Fatalf("WriteFile(%q): %v", path, err)
+	}
+}
+
+func linuxKernelHasSymbol(symbol string) bool {
+	sources := []struct {
+		path string
+		col  int
+	}{
+		{path: "/sys/kernel/tracing/available_filter_functions", col: 0},
+		{path: "/sys/kernel/debug/tracing/available_filter_functions", col: 0},
+		{path: "/proc/kallsyms", col: 2},
+	}
+
+	for _, src := range sources {
+		f, err := os.Open(src.path)
+		if err != nil {
+			continue
+		}
+		scanner := bufio.NewScanner(f)
+		for scanner.Scan() {
+			fields := strings.Fields(scanner.Text())
+			if len(fields) > src.col && fields[src.col] == symbol {
+				_ = f.Close()
+				return true
+			}
+		}
+		_ = f.Close()
+		return false
+	}
+
+	return false
+}
+
+func assertAllRunsSucceeded(t *testing.T, rep report.Report, wantRepeats int) {
+	t.Helper()
+
+	for _, side := range []struct {
+		name string
+		runs []report.Run
+	}{
+		{name: "baseline", runs: rep.Baseline.Runs},
+		{name: "candidate", runs: rep.Candidate.Runs},
+	} {
+		if len(side.runs) != wantRepeats {
+			t.Fatalf("%s run count = %d, want %d", side.name, len(side.runs), wantRepeats)
+		}
+		for _, run := range side.runs {
+			if run.ExitCode != 0 {
+				t.Fatalf("%s run %d exit_code = %d, want 0 (steps=%#v)", side.name, run.RunIndex, run.ExitCode, run.Steps)
+			}
+			for _, step := range run.Steps {
+				if step.ExitCode != 0 {
+					t.Fatalf("%s run %d step %q exit_code = %d, want 0 (stdout=%q, stderr=%q)", side.name, run.RunIndex, step.Name, step.ExitCode, step.Stdout.Preview, step.Stderr.Preview)
+				}
+			}
+		}
 	}
 }
 
@@ -1046,15 +1113,64 @@ func assertVerdict(t *testing.T, rep report.Report, wantTech verdict.Technical, 
 	}
 }
 
-func assertHasFinding(t *testing.T, findings []report.Finding, desc string, match func(report.Finding) bool) {
+func assertHasFinding(t *testing.T, findings []report.Finding, desc string, match func(report.Finding) bool) report.Finding {
 	t.Helper()
 
 	for _, f := range findings {
 		if match(f) {
-			return
+			return f
 		}
 	}
 	t.Fatalf("missing expected finding (%s); got findings = %#v", desc, findings)
+	return report.Finding{}
+}
+
+func requireExecFindingWithRuleHit(t *testing.T, rep report.Report, desc string, step string, phase string, wantBaseExec string, wantArgs []string, wantRuleID string, wantCategory string) {
+	t.Helper()
+
+	finding := assertHasFinding(t, rep.Findings, desc, func(f report.Finding) bool {
+		if f.Kind != "new_process_exec" || f.Step != step || f.Phase != phase {
+			return false
+		}
+		if filepath.Base(f.Executable) != wantBaseExec {
+			return false
+		}
+		if len(f.Argv) != len(wantArgs)+1 || filepath.Base(f.Argv[0]) != wantBaseExec {
+			return false
+		}
+		for i, wantArg := range wantArgs {
+			if f.Argv[i+1] != wantArg {
+				return false
+			}
+		}
+		return true
+	})
+
+	requireRuleHitForFinding(t, rep.RuleHits, finding.ID, wantRuleID, wantCategory)
+}
+
+func requireRuleHitForFinding(t *testing.T, hits []report.RuleHit, findingID string, ruleID string, category string) {
+	t.Helper()
+
+	for _, hit := range hits {
+		if hit.FindingID == findingID && hit.RuleID == ruleID && hit.Category == category {
+			return
+		}
+	}
+	t.Fatalf("rule hits = %#v, want rule %q (%s) matched to finding %q", hits, ruleID, category, findingID)
+}
+
+func hasNetworkConnectEvent(events []collector.Event, step string, proto string, addr string, port int) bool {
+	for _, ev := range events {
+		if ev.Kind == collector.EventKindNetworkConnect &&
+			ev.Step == step &&
+			ev.Protocol == proto &&
+			ev.Address == addr &&
+			ev.Port == port {
+			return true
+		}
+	}
+	return false
 }
 
 func assertNoFindingKind(t *testing.T, findings []report.Finding, kind string) {

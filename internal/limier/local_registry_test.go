@@ -135,10 +135,17 @@ func startLocalNPMRegistry(t *testing.T, packages []localNPMPackage, containerAc
 		_ = json.NewEncoder(w).Encode(packument)
 	})
 
-	bindAddr := "127.0.0.1:0"
+	bindHost := "127.0.0.1"
+	containerHost := "127.0.0.1"
 	if containerAccessible {
-		bindAddr = "0.0.0.0:0"
+		if runtime.GOOS == "linux" {
+			bindHost = resolveDockerHostForRegistry(t)
+			containerHost = bindHost
+		} else {
+			containerHost = "host.docker.internal"
+		}
 	}
+	bindAddr := net.JoinHostPort(bindHost, "0")
 	ln, err := net.Listen("tcp4", bindAddr)
 	if err != nil {
 		t.Fatalf("listen local npm registry (%s): %v", bindAddr, err)
@@ -159,12 +166,8 @@ func startLocalNPMRegistry(t *testing.T, packages []localNPMPackage, containerAc
 	t.Cleanup(closeFn)
 
 	port := ln.Addr().(*net.TCPAddr).Port
-	localURL := fmt.Sprintf("http://127.0.0.1:%d", port)
-	containerURL := localURL
-	if containerAccessible {
-		containerHost := resolveDockerHostForRegistry(t)
-		containerURL = fmt.Sprintf("http://%s:%d", containerHost, port)
-	}
+	localURL := fmt.Sprintf("http://%s:%d", bindHost, port)
+	containerURL := fmt.Sprintf("http://%s:%d", containerHost, port)
 
 	return localNPMRegistry{
 		LocalURL:     localURL,

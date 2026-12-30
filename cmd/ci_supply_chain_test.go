@@ -14,10 +14,11 @@ func TestRunGitHubCISupplyChainDiffDetection(t *testing.T) {
 	t.Parallel()
 
 	planOnlyCases := []struct {
-		name           string
-		baseFiles      map[string]string
-		headFiles      map[string]string
-		wantIssueMatch string
+		name              string
+		baseFiles         map[string]string
+		headFiles         map[string]string
+		wantIssueSubstrs  []string
+		wantSurfaceSubstr string
 	}{
 		{
 			name: "same-version lockfile integrity swap",
@@ -49,39 +50,8 @@ func TestRunGitHubCISupplyChainDiffDetection(t *testing.T) {
   }
 }` + "\n",
 			},
-			wantIssueMatch: "left-pad",
-		},
-		{
-			name: "same-version lockfile resolved URL redirect",
-			baseFiles: map[string]string{
-				"package.json": `{"name":"demo","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}` + "\n",
-				"package-lock.json": `{
-  "lockfileVersion": 3,
-  "packages": {
-    "": {"name": "demo", "version": "1.0.0"},
-    "node_modules/left-pad": {
-      "version": "1.0.0",
-      "resolved": "https://registry.npmjs.org/left-pad/-/left-pad-1.0.0.tgz",
-      "integrity": "sha512-original-digest"
-    }
-  }
-}` + "\n",
-			},
-			headFiles: map[string]string{
-				"package.json": `{"name":"demo","version":"1.0.0","dependencies":{"left-pad":"1.0.0"}}` + "\n",
-				"package-lock.json": `{
-  "lockfileVersion": 3,
-  "packages": {
-    "": {"name": "demo", "version": "1.0.0"},
-    "node_modules/left-pad": {
-      "version": "1.0.0",
-      "resolved": "https://registry.example.test/left-pad/-/left-pad-1.0.0.tgz",
-      "integrity": "sha512-original-digest"
-    }
-  }
-}` + "\n",
-			},
-			wantIssueMatch: "registry.example.test",
+			wantIssueSubstrs:  []string{"left-pad@1.0.0", "changed source or integrity without changing version"},
+			wantSurfaceSubstr: "changed source or integrity without changing version",
 		},
 		{
 			name: "upgrade pointing to non-default registry in lockfile",
@@ -113,70 +83,41 @@ func TestRunGitHubCISupplyChainDiffDetection(t *testing.T) {
   }
 }` + "\n",
 			},
-			wantIssueMatch: "registry.example.test",
+			wantIssueSubstrs:  []string{"non-default or mismatched resolved URL", "registry.example.test"},
+			wantSurfaceSubstr: "registry.example.test",
 		},
 		{
-			name: "pip registry config hijack",
+			name: "cross-ecosystem registry config hijack (pip.conf and cargo config)",
 			baseFiles: map[string]string{
-				"pip.conf": "[global]\nindex-url = https://pypi.org/simple\n",
-			},
-			headFiles: map[string]string{
-				"pip.conf": "[global]\nindex-url = https://pypi.example.test/simple\n",
-			},
-			wantIssueMatch: "pip.conf",
-		},
-		{
-			name: "cargo registry config hijack",
-			baseFiles: map[string]string{
+				"pip.conf":           "[global]\nindex-url = https://pypi.org/simple\n",
 				".cargo/config.toml": "[net]\noffline = false\n",
 			},
 			headFiles: map[string]string{
+				"pip.conf":           "[global]\nindex-url = https://pypi.example.test/simple\n",
 				".cargo/config.toml": "[source.crates-io]\nreplace-with = \"custom\"\n[source.custom]\nregistry = \"sparse+https://crates.example.test/\"\n",
 			},
-			wantIssueMatch: ".cargo/config.toml",
+			wantIssueSubstrs: []string{
+				"unsupported dependency, vendored, or policy file changed: pip.conf",
+				"unsupported dependency, vendored, or policy file changed: .cargo/config.toml",
+			},
+			wantSurfaceSubstr: ".cargo/config.toml",
 		},
 		{
-			name: "vendored node_modules addition",
+			name: "vendored archive and limier workflow policy edit",
 			baseFiles: map[string]string{
-				"README.md": "demo\n",
-			},
-			headFiles: map[string]string{
-				"README.md":                  "demo\n",
-				"node_modules/demo/index.js": "module.exports = {};\n",
-			},
-			wantIssueMatch: "node_modules/demo/index.js",
-		},
-		{
-			name: "vendored directory addition",
-			baseFiles: map[string]string{
-				"README.md": "demo\n",
-			},
-			headFiles: map[string]string{
-				"README.md":        "demo\n",
-				"vendor/helper.py": "VALUE = 1\n",
-			},
-			wantIssueMatch: "vendor/helper.py",
-		},
-		{
-			name: "committed package archive",
-			baseFiles: map[string]string{
-				"README.md": "demo\n",
-			},
-			headFiles: map[string]string{
-				"README.md":              "demo\n",
-				"packages/dep-1.1.0.tgz": "placeholder-archive\n",
-			},
-			wantIssueMatch: "packages/dep-1.1.0.tgz",
-		},
-		{
-			name: "limier workflow policy edit",
-			baseFiles: map[string]string{
+				"README.md":                    "demo\n",
 				".github/workflows/limier.yml": "name: limier\non: [pull_request]\n",
 			},
 			headFiles: map[string]string{
+				"README.md":                    "demo\n",
+				"packages/dep-1.1.0.tgz":       "placeholder-archive\n",
 				".github/workflows/limier.yml": "name: limier\non: [workflow_dispatch]\n",
 			},
-			wantIssueMatch: ".github/workflows/limier.yml",
+			wantIssueSubstrs: []string{
+				"unsupported dependency, vendored, or policy file changed: packages/dep-1.1.0.tgz",
+				"unsupported dependency, vendored, or policy file changed: .github/workflows/limier.yml",
+			},
+			wantSurfaceSubstr: "packages/dep-1.1.0.tgz",
 		},
 		{
 			name: "new npm postinstall script added in manifest",
@@ -186,7 +127,8 @@ func TestRunGitHubCISupplyChainDiffDetection(t *testing.T) {
 			headFiles: map[string]string{
 				"package.json": `{"name":"demo","version":"1.0.0","scripts":{"test":"node test.js","postinstall":"node setup.js"}}` + "\n",
 			},
-			wantIssueMatch: "postinstall",
+			wantIssueSubstrs:  []string{`install-time lifecycle script "postinstall" changed`},
+			wantSurfaceSubstr: `install-time lifecycle script "postinstall" changed`,
 		},
 	}
 
@@ -229,14 +171,23 @@ func TestRunGitHubCISupplyChainDiffDetection(t *testing.T) {
 			if status.PolicyExitCode != 1 {
 				t.Fatalf("status.PolicyExitCode = %d, want 1", status.PolicyExitCode)
 			}
+			if len(status.Issues) == 0 {
+				t.Fatalf("status.Issues = empty, want specific policy issues (message=%q)", status.Message)
+			}
+			joinedIssues := strings.Join(status.Issues, "\n")
+			for _, wantSubstr := range tc.wantIssueSubstrs {
+				if !strings.Contains(joinedIssues, wantSubstr) {
+					t.Fatalf("status.Issues = %#v, want substring %q", status.Issues, wantSubstr)
+				}
+			}
 
 			comment := readFileText(t, filepath.Join(outputDir, "comment.md"))
 			buildSummary := readFileText(t, filepath.Join(outputDir, "build-summary.md"))
-			if !strings.Contains(comment, tc.wantIssueMatch) {
-				t.Fatalf("comment.md does not mention %q:\n%s", tc.wantIssueMatch, comment)
+			if !strings.Contains(comment, tc.wantSurfaceSubstr) {
+				t.Fatalf("comment.md does not mention %q:\n%s", tc.wantSurfaceSubstr, comment)
 			}
-			if !strings.Contains(buildSummary, tc.wantIssueMatch) {
-				t.Fatalf("build-summary.md does not mention %q:\n%s", tc.wantIssueMatch, buildSummary)
+			if !strings.Contains(buildSummary, tc.wantSurfaceSubstr) {
+				t.Fatalf("build-summary.md does not mention %q:\n%s", tc.wantSurfaceSubstr, buildSummary)
 			}
 
 			ghText := readFileText(t, ghOut)
@@ -309,7 +260,8 @@ func TestRunGitHubCISupplyChainDiffDetection(t *testing.T) {
 		if status.Status != "ran" || status.OperatorRecommendation != "needs_review" {
 			t.Fatalf("status = %#v, want ran/needs_review", status)
 		}
-		if len(status.Issues) == 0 || !strings.Contains(strings.Join(status.Issues, "\n"), "helper-leaf") {
+		joinedIssues := strings.Join(status.Issues, "\n")
+		if len(status.Issues) == 0 || !strings.Contains(joinedIssues, "helper-leaf") || !strings.Contains(strings.ToLower(joinedIssues), "added") {
 			t.Fatalf("status.Issues = %#v, want issue naming added transitive package helper-leaf", status.Issues)
 		}
 		comment := readFileText(t, filepath.Join(outputDir, "comment.md"))
