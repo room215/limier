@@ -47,7 +47,7 @@ jobs:
 
   ebpf-docker-smoke:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
@@ -79,6 +79,7 @@ jobs:
           go build -o "$RUNNER_TEMP/limier" .
           go test -c -o "$RUNNER_TEMP/limier-collector-ebpf.test" ./internal/collector
           go test -c -o "$RUNNER_TEMP/limier-docker-ebpf.test" ./internal/env/docker
+          go test -c -o "$RUNNER_TEMP/limier-detection-ebpf.test" ./internal/limier
 
       - name: Run collector eBPF test
         run: |
@@ -314,6 +315,17 @@ jobs:
             .baseline.stable == true and
             .candidate.stable == true
           ' "$out/report.json"
+
+      - name: Pull Cargo detection image
+        run: docker pull rust:1
+
+      - name: E2E real-package behavioral detection (npm, pip, cargo)
+        run: |
+          sudo env LIMIER_EBPF_INTEGRATION=1 \
+            "$RUNNER_TEMP/limier-detection-ebpf.test" \
+            -test.run '^TestRealPackageBehavioralDetection$' \
+            -test.timeout 10m \
+            -test.v
 
       - name: Dump E2E diagnostics on failure
         if: failure()
